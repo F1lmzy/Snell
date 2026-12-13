@@ -1,0 +1,10 @@
+[package]
+name = "film-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Film look kernels: color, tone, LUT, lens, halation, grain, tiling."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

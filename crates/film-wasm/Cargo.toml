@@ -1,0 +1,13 @@
+[package]
+name = "film-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "wasm-bindgen adapter for film-core."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+film-core = { path = "../film-core" }
+wasm-bindgen = "=0.2.130"

@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "snell-film-camera",
+  "compatibility_date": "2026-12-01",
+  // Edge shim (worker.ts) serves the static app and stamps security headers.
+  // No image processing happens at the edge; photos never leave the browser.
+  "main": "./worker.ts",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "not_found_handling": "single-page-application",
+    "html_handling": "auto-trailing-slash"
+  },
+  "observability": { "enabled": false }
+}

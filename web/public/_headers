@@ -1,0 +1,11 @@
+# Served from the assets directory (dist/). No edge processing; photos never
+# leave the browser. WASM needs 'wasm-unsafe-eval' under CSP.
+#
+# application/wasm is served automatically for .wasm files.
+
+/*:
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' blob: data:; style-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Resource-Policy: same-origin

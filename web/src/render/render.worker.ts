@@ -21,6 +21,7 @@ import {
   toImageData,
 } from './imageIO';
 import { loadEngine, type LoadedEngine } from './wasmLoader';
+import { sha256Hex } from '../util/sha256';
 
 const PREVIEW_LONG_EDGE = 1600;
 const TILE_CORE = 512;
@@ -132,8 +133,7 @@ async function ensureLut(engine: EngineApi, lut: ResolvedSettings['lut']): Promi
   if (buf.byteLength !== lut.size ** 3 * 3 * 2) {
     throw new IoError('PRESET_INVALID', 'LUT byte length mismatch');
   }
-  const digest = await crypto.subtle.digest('SHA-256', buf);
-  const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const hex = await sha256Hex(new Uint8Array(buf));
   if (hex !== lut.sha256) throw new IoError('PRESET_INVALID', 'LUT hash mismatch');
   const id = nextLutId++;
   try {

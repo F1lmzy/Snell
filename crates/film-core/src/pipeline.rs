@@ -13,7 +13,7 @@
 
 use crate::blur::{blur_mask, blur_premul, Img};
 use crate::color::{decode, decode_u8, encode_ext, encode_u8, luminance, smoothstep};
-use crate::grain::cell_px as grain_cell_px;
+use crate::grain::{cell_px as grain_cell_px, encode_slope};
 use crate::lens::{coc_radius, radial_weight, sample_depth_bilinear, vignette_factor, DepthMap, MaskMap, BOKEH_BANDS};
 use crate::lut::{apply_lut, Lut};
 use crate::params::{EngineParams, StockKind};
@@ -226,7 +226,12 @@ pub fn render_tile(
                                 );
                                 ach + (v - ach) * stock.grain_color
                             };
-                            c[ch] += n * params.grain * response_shape_pub(stock, lum);
+                            // Amplitude is specified in sRGB-encoded units: convert
+                            // to a linear offset through the transfer slope so the
+                            // grain looks uniform across tones.
+                            let slope = encode_slope(lum).max(0.5);
+                            c[ch] += n * params.grain * stock.grain_amplitude * response_shape_pub(stock, lum)
+                                / slope;
                         }
                     }
                 }
@@ -707,6 +712,51 @@ mod tests {
             assert_eq!(a[i * 4], a[i * 4 + 1]);
             assert_eq!(a[i * 4 + 1], a[i * 4 + 2]);
         }
+    }
+
+    #[test]
+    fn grain_matches_encoded_amplitude() {
+        // Flat 0.46-encoded gray (~0.18 linear): grain at 1.0 with amplitude
+        // 0.04 and flat response must deviate by ~0.04 encoded units, not by
+        // 0.04 linear (which would read ~10x stronger).
+        let p = EngineParams {
+            grain: 1.0,
+            stock: Some(crate::params::StockParams {
+                kind: StockKind::Color,
+                lut_id: None,
+                tone: vec![[0.0, 0.0], [1.0, 1.0]],
+                mono_weights: None,
+                grain_size: 1.5,
+                grain_amplitude: 0.04,
+                grain_response: [1.0, 1.0, 1.0],
+                grain_color: 0.0,
+                halation_tint: [1.0, 0.24, 0.07],
+                halation_gain: 0.0,
+            }),
+            ..neutral_params()
+        }
+        .sanitized();
+        let (w, h) = (64, 64);
+        let mut input = vec![0u8; w * h * 4];
+        for i in 0..w * h {
+            input[i * 4] = 118;
+            input[i * 4 + 1] = 118;
+            input[i * 4 + 2] = 118;
+            input[i * 4 + 3] = 255;
+        }
+        let ctx = Context {
+            luts: &HashMap::new(),
+            depth: None,
+            mask: None,
+        };
+        let full = Rect { x: 0, y: 0, w, h };
+        let out = render_tile(&ctx, &p, w, h, &full, &input, &full);
+        let mut worst = 0i32;
+        for i in 0..w * h {
+            worst = worst.max((out[i * 4] as i32 - 118).abs());
+        }
+        assert!(worst <= 14, "worst {worst}");
+        assert!(worst >= 2, "grain invisible? worst {worst}");
     }
 
     #[test]

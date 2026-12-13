@@ -7,6 +7,7 @@
 
 import * as ort from 'onnxruntime-web/wasm';
 import type { FromDepthWorker, ToDepthWorker } from '../protocol';
+import { sha256Hex } from '../util/sha256';
 
 const post = (m: FromDepthWorker, transfer: Transferable[] = []) => postMessage(m, transfer);
 
@@ -32,8 +33,7 @@ async function fetchParts(baseUrl: string, manifest: { size: number; sha256: str
     o += c.length;
   }
   if (out.length !== manifest.size) throw new Error('size mismatch');
-  const digest = await crypto.subtle.digest('SHA-256', out as BufferSource);
-  const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const hex = await sha256Hex(out);
   if (hex !== manifest.sha256) throw new Error('hash mismatch');
   return out;
 }

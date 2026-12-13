@@ -32,4 +32,17 @@ test('lens mode analyzes depth and blurs background', async ({ page }) => {
   });
   expect(after.some((v, i) => Math.abs(v - (before[i] as number)) > 1)).toBe(true);
   expect(errors).toEqual([]);
+
+  // Depth-map view: proves the on-device model ran (bright = near).
+  await page.getByRole('button', { name: 'Depth map' }).click();
+  await page.waitForTimeout(1500);
+  const depthPx = await page.evaluate(() => {
+    const c = document.querySelector('canvas.photo') as HTMLCanvasElement;
+    const d = c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data;
+    let lit = 0;
+    for (let i = 0; i < d.length; i += 40) if (d[i] + d[i + 1] + d[i + 2] > 60) lit++;
+    return { w: c.width, lit };
+  });
+  expect(depthPx.w).toBeGreaterThan(0);
+  expect(depthPx.lit).toBeGreaterThan(0);
 });

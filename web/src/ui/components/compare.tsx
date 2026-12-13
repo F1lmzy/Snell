@@ -11,10 +11,11 @@ import { useEffect, useRef } from 'react';
 export interface CompareDraw {
   after: ImageBitmap | null;
   original: ImageBitmap | null;
+  depth: ImageBitmap | null;
   detail: boolean;
   split: boolean;
   splitPos: number; // 0..100
-  mode: 'after' | 'original' | 'lens';
+  mode: 'after' | 'original' | 'lens' | 'depth';
 }
 
 export function CompareCanvas(props: {
@@ -31,8 +32,8 @@ export function CompareCanvas(props: {
   useEffect(() => {
     const canvas = ref.current;
     if (!canvas) return;
-    const { after, original, detail, split, splitPos, mode } = props.draw;
-    const main = mode === 'original' ? original : after;
+    const { after, original, depth, detail, split, splitPos, mode } = props.draw;
+    const main = mode === 'original' ? original : mode === 'depth' ? depth : after;
     if (!main) return;
     canvas.width = main.width;
     canvas.height = main.height;

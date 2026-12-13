@@ -40,7 +40,7 @@ import {
 
 const renderClient = new RenderClient();
 
-type ViewMode = 'after' | 'original' | 'lens';
+type ViewMode = 'after' | 'original' | 'lens' | 'depth';
 
 export default function App() {
   const history = useEditorHistory(isCustomized);
@@ -72,6 +72,7 @@ export default function App() {
 
   const afterRef = useRef<ImageBitmap | null>(null);
   const origRef = useRef<ImageBitmap | null>(null);
+  const depthBmpRef = useRef<ImageBitmap | null>(null);
   const [paint, setPaint] = useState(0);
   const photoBox = useRef<HTMLDivElement>(null);
   const depthRef = useRef<DepthClient | null>(null);
@@ -262,6 +263,8 @@ export default function App() {
         renderClient.clearDepth();
         renderClient.clearMask();
         maskStore.current = null;
+        depthBmpRef.current?.close();
+        depthBmpRef.current = null;
         setPaintMode(null);
         setMaskRev(0);
         afterRef.current?.close();
@@ -296,6 +299,8 @@ export default function App() {
     renderClient.clear();
     depthRef.current?.cancel();
     depthRef.current = null;
+    depthBmpRef.current?.close();
+    depthBmpRef.current = null;
     setSession(null);
     setThumbs({});
     setDepthAvailable(false);
@@ -353,6 +358,8 @@ export default function App() {
     setAnalyzing(true);
     setDepthProgress('Preparing…');
     setError(null);
+    depthBmpRef.current?.close();
+    depthBmpRef.current = null;
     try {
       const d = getDepth();
       if (modelSizeMB === null) {
@@ -390,7 +397,7 @@ export default function App() {
 
   const onTapPhoto = useCallback(
     async (x: number, y: number) => {
-      if (!session || !frame) return;
+      if (!session || !frame || viewMode === 'depth') return;
       if (detail) {
         // Recenter the 1:1 crop.
         const bmp = afterRef.current ?? origRef.current;
@@ -419,7 +426,7 @@ export default function App() {
         showError(e);
       }
     },
-    [session, frame, detail, settings.lens.enabled, depthAvailable, history, showError],
+    [session, frame, detail, viewMode, settings.lens.enabled, depthAvailable, history, showError],
   );
 
   /* ----- lens correction brush ----- */
@@ -468,6 +475,28 @@ export default function App() {
     setMaskRev((r) => r + 1);
     setAnnounce('Lens correction cleared.');
   }, []);
+
+  /* ----- depth-map preview ----- */
+
+  useEffect(() => {
+    if (viewMode !== 'depth' || !depthAvailable || depthBmpRef.current) return;
+    let dead = false;
+    void (async () => {
+      const prev = getDepth().depthPreview();
+      if (!prev || dead) return;
+      const bmp = await createImageBitmap(new ImageData(prev.pixels, prev.width, prev.height));
+      if (dead) {
+        bmp.close();
+        return;
+      }
+      depthBmpRef.current?.close();
+      depthBmpRef.current = bmp;
+      setPaint((p) => p + 1);
+    })();
+    return () => {
+      dead = true;
+    };
+  }, [viewMode, depthAvailable, paint]);
 
   /* ----- export ----- */
 
@@ -519,9 +548,10 @@ export default function App() {
 
   /* ----- render ----- */
 
-  const draw: { after: ImageBitmap | null; original: ImageBitmap | null } = {
+  const draw: { after: ImageBitmap | null; original: ImageBitmap | null; depth: ImageBitmap | null } = {
     after: afterRef.current,
     original: origRef.current,
+    depth: depthBmpRef.current,
   };
 
   return (
@@ -602,21 +632,23 @@ export default function App() {
                 draw={{
                   after: draw.after,
                   original: draw.original,
+                  depth: draw.depth,
                   detail,
-                  split: split && !detail,
+                  split: split && !detail && viewMode !== 'depth',
                   splitPos,
                   mode: viewMode,
                 }}
                 paint={paint}
-                paintMode={detail ? null : paintMode}
-                focusableLabel={viewMode === 'original' ? 'Original photo' : 'Filtered photo'}
+                paintMode={detail || viewMode === 'depth' ? null : paintMode}
+                focusableLabel={viewMode === 'depth' ? 'Depth map' : viewMode === 'original' ? 'Original photo' : 'Filtered photo'}
                 onTap={onTapPhoto}
                 onStroke={onStroke}
               />
             </div>
             <div className="row wrap" role="group" aria-label="Comparison">
-              {(['after', 'lens', 'original'] as const).map((m) => {
+              {(['after', 'lens', 'depth', 'original'] as const).map((m) => {
                 if (m === 'lens' && (!settings.lens.enabled || !depthAvailable)) return null;
+                if (m === 'depth' && !depthAvailable) return null;
                 return (
                   <button
                     key={m}
@@ -625,7 +657,7 @@ export default function App() {
                     aria-pressed={viewMode === m}
                     onClick={() => setViewMode(m)}
                   >
-                    {m === 'after' ? 'After' : m === 'lens' ? 'Lens only' : 'Original'}
+                    {m === 'after' ? 'After' : m === 'lens' ? 'Lens only' : m === 'depth' ? 'Depth map' : 'Original'}
                   </button>
                 );
               })}
@@ -633,13 +665,13 @@ export default function App() {
                 type="button"
                 className={split && !detail ? 'chip active' : 'chip'}
                 aria-pressed={split && !detail}
-                disabled={detail}
+                disabled={detail || viewMode === 'depth'}
                 onClick={() => setSplit((v) => !v)}
               >
                 Split
               </button>
               <label className="switch">
-                <input type="checkbox" checked={detail} onChange={(e) => setDetail(e.target.checked)} />
+                <input type="checkbox" checked={detail} disabled={viewMode === 'depth'} onChange={(e) => setDetail(e.target.checked)} />
                 <span>1:1 detail</span>
               </label>
             </div>
@@ -683,7 +715,9 @@ export default function App() {
               </label>
             )}
             <p className="muted">
-              {frame ? `${frame.width}×${frame.height} in view` : ''} · tap photo to {detail ? 'move the detail crop' : settings.lens.enabled && depthAvailable ? 'focus or move detail' : 'move the detail crop (enable it above)'}.
+              {viewMode === 'depth'
+                ? 'Depth map from Depth Anything V2 Small, on-device. Bright areas are nearer.'
+                : `${frame ? `${frame.width}×${frame.height} in view` : ''} · tap photo to ${detail ? 'move the detail crop' : settings.lens.enabled && depthAvailable ? 'focus or move detail' : 'move the detail crop (enable it above)'}.`}
             </p>
           </div>
 

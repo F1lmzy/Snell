@@ -5,6 +5,12 @@ import { RenderError, type DepthClientApi, type DepthProgress, type RenderClient
 export const MODEL_BASE_URL = '/models/depth-anything-v2-small-int8/';
 export const ORT_BASE_URL = '/ort/1.31.1/';
 
+export interface DepthMapPreview {
+  width: number;
+  height: number;
+  pixels: Uint8ClampedArray<ArrayBuffer>;
+}
+
 export class DepthClient implements DepthClientApi {
   private worker: Worker | null = null;
   private reqSeq = 1;
@@ -40,7 +46,8 @@ export class DepthClient implements DepthClientApi {
           const p = this.pending.get(m.requestId);
           if (p) {
             this.pending.delete(m.requestId);
-            // Forward to the render worker before resolving.
+            // Retain a copy for the depth-map preview; forward the original.
+            this.lastDepth = { width: m.width, height: m.height, data: m.data.slice() };
             try {
               this.render.setDepth(m.width, m.height, m.data);
             } catch { /* render worker will report */ }
@@ -65,6 +72,41 @@ export class DepthClient implements DepthClientApi {
   }
 
   private progressCb: ((p: DepthProgress) => void) | null = null;
+  private lastDepth: { width: number; height: number; data: Float32Array } | null = null;
+
+  /**
+   * Visualize the last analyzed depth map (magma colormap, bright = near).
+   * Rendered on the main thread from the retained copy; the render worker
+   * keeps its own transferred copy. Null when nothing was analyzed.
+   */
+  depthPreview(): DepthMapPreview | null {
+    const d = this.lastDepth;
+    if (!d) return null;
+    const n = d.width * d.height;
+    const pixels = new Uint8ClampedArray(n * 4);
+    // Magma-ish stops: black -> purple -> magenta -> orange -> pale yellow.
+    const stops: [number, [number, number, number]][] = [
+      [0.0, [0, 0, 4]],
+      [0.25, [59, 15, 79]],
+      [0.5, [131, 38, 129]],
+      [0.75, [241, 96, 93]],
+      [1.0, [252, 253, 191]],
+    ];
+    for (let i = 0; i < n; i++) {
+      const raw = d.data[i];
+      const t = Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0;
+      let s = 0;
+      while (s < stops.length - 2 && t > stops[s + 1][0]) s++;
+      const [t0, c0] = stops[s];
+      const [t1, c1] = stops[s + 1];
+      const f = (t - t0) / Math.max(1e-6, t1 - t0);
+      pixels[i * 4] = Math.round(c0[0] + (c1[0] - c0[0]) * f);
+      pixels[i * 4 + 1] = Math.round(c0[1] + (c1[1] - c0[1]) * f);
+      pixels[i * 4 + 2] = Math.round(c0[2] + (c1[2] - c0[2]) * f);
+      pixels[i * 4 + 3] = 255;
+    }
+    return { width: d.width, height: d.height, pixels };
+  }
 
   async modelSize(): Promise<number> {
     const res = await fetch(`${MODEL_BASE_URL}manifest.json`);
@@ -112,6 +154,7 @@ export class DepthClient implements DepthClientApi {
 
   cancel(): void {
     this.cancelled = true;
+    this.lastDepth = null;
     for (const [, p] of this.pending) p.reject(new RenderError('CANCELLED', true, 'cancelled'));
     this.pending.clear();
     try {

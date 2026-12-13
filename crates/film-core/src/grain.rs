@@ -25,6 +25,17 @@ fn hash2(ix: i64, iy: i64, seed: u32, channel: u32) -> f32 {
     ((z >> 40) as f32) / 16_777_216.0
 }
 
+/// Slope dE/dL of the sRGB transfer at linear luminance L: converts an
+/// sRGB-encoded-domain amplitude (as the spec writes grain amplitude) to a
+/// linear-light offset so grain looks perceptually uniform.
+pub fn encode_slope(lum: f32) -> f32 {
+    let l = lum.max(0.0);
+    if l <= 0.003_130_8 {
+        12.92
+    } else {
+        (1.055 / 2.4) * l.powf(1.0 / 2.4 - 1.0)
+    }
+}
 /// Smooth value noise at lattice position (gx, gy).
 fn value_noise(gx: f32, gy: f32, seed: u32, channel: u32) -> f32 {
     let x0 = gx.floor() as i64;

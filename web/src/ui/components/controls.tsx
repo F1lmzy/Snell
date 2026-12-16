@@ -222,6 +222,11 @@ export function LensPanel(props: {
                   ? `Depth model: ~${props.modelSizeMB.toFixed(0)} MB download (once, cached). Photos stay on this device.`
                   : 'Depth model size unknown until fetched.'}
               </p>
+              <p className="muted">
+                Depth Pro 2 S derivative: single-image ONNX, INT8 matrix weights, no focal-length estimator.
+                {' '}<a href="/depthpro2-license.txt" target="_blank" rel="noreferrer">Research only</a>.
+                {' '}Apple Machine Learning Research Model is licensed under the Apple Machine Learning Research Model License Agreement.
+              </p>
               <button type="button" className="btn" disabled={props.analyzing} onClick={props.onAnalyze}>
                 {props.analyzing ? 'Analyzing…' : 'Analyze depth'}
               </button>

@@ -1,0 +1,88 @@
+title: Workshop Task
+description: Explore, implement one atomic task, verify, get human approval, adversarially review, then verify again.
+isolation:
+  mode: worktree
+  base: main # no git remote configured in this repo; falls back cleanly to local main
+pacing: { on_hold: wait }
+
+manager:
+  prompt: |
+    Respect the workshop WIP cap: at most 2-3 active workshop-task worktrees at once.
+    Never decide a human_review gate yourself; pass human feedback to the craftsman verbatim.
+
+inputs:
+  task:
+    type: string
+    required: true
+  context_brief:
+    type: string
+    required: false
+
+steps:
+  - id: explore
+    title: Build Context Brief
+    role:
+      name: repo-explorer
+      pacing: { on_hold: wait }
+      prompt: |
+        Build a concise Context Brief for this task (keep it brief if a valid Context Brief is already provided):
+        Task: {{ inputs.task }}
+        Existing brief: {{ inputs.context_brief }}
+    inputs: [task, context_brief]
+    outputs:
+      brief: { type: string, description: Concise repo context brief }
+
+  - id: implement
+    needs: [explore]
+    role:
+      name: craftsman
+      pacing: { on_hold: fallback }
+      prompt: |
+        Implement this atomic task cleanly inside the current Git worktree.
+        Task: {{ inputs.task }}
+        Context Brief: {{ inputs.brief }}
+        If this is a rework attempt after human rejection or adversarial review, resolve every finding directly.
+    inputs:
+      task: ~
+      brief: "{{ steps.explore.outputs.brief }}"
+
+  - id: verify
+    needs: [implement]
+    script: { run: verify.sh }
+    timeout: 30m
+
+  - id: human_review
+    needs: [verify]
+    gate:
+      question: |
+        Diff is ready and deterministic checks passed.
+        Inspect the worktree diff in Paseo:
+        - Approve to run Gemini Pro Adversarial Review
+        - Reject with steering notes to send back to the Craftsman
+    on:
+      rejected:
+        goto: implement
+
+  - id: adversarial_review
+    needs: [human_review]
+    role:
+      name: adversarial-reviewer
+      pacing: { on_hold: wait }
+      archive_agents: true
+      prompt: |
+        Perform an adversarial review of the current worktree diff against the base branch.
+        Task: {{ inputs.task }}
+        Context Brief: {{ inputs.brief }}
+    inputs:
+      task: ~
+      brief: "{{ steps.explore.outputs.brief }}"
+    outcomes: [ok, changes_requested]
+    on:
+      changes_requested:
+        goto: implement
+        max_loops: 2
+
+  - id: final_verify
+    needs: [adversarial_review]
+    script: { run: verify.sh }
+    timeout: 30m

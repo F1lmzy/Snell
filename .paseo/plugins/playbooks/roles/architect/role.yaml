@@ -1,0 +1,4 @@
+title: Architect
+readonly: true
+agent:
+  tier: chatgpt_pro

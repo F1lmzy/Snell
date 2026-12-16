@@ -558,13 +558,13 @@ export default function App() {
     <div className="app">
       <header className="topbar">
         <div>
-          <h1>Snell Film Camera</h1>
-          {caps && <p className="muted caps">{caps} · photos never leave this device</p>}
+          <h1 title={caps ?? undefined}>Snell <span>Film Camera</span></h1>
         </div>
         <div className="row">
+          {!session && <span className="privacy">On-device processing</span>}
           {session && (
             <>
-              <button type="button" className="btn" onClick={() => setDialogOpen(true)}>
+              <button type="button" className="btn primary" onClick={() => setDialogOpen(true)}>
                 Save
               </button>
               <button type="button" className="btn ghost" onClick={clearPhoto}>
@@ -590,31 +590,39 @@ export default function App() {
 
       {!session ? (
         <main className="empty">
-          <h2>Give a photo a film camera look</h2>
-          <p className="muted">JPEG, PNG or still WebP · up to 30 MB / 24 MP · processed on-device.</p>
-          <label className="btn primary file-label">
-            Choose a photo
-            <input
-              type="file"
-              className="sr-only"
-              accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
-              disabled={busy}
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                e.target.value = '';
-                if (f) void openFile(f);
-              }}
-            />
-          </label>
-          <button
-            type="button"
-            className="btn"
-            disabled={busy}
-            onClick={() => void makeSampleFile().then(openFile, showError)}
-          >
-            {busy ? 'Opening…' : 'Try a sample photo'}
-          </button>
-          <p className="muted">List supported formats beside the file picker: JPEG · PNG · WebP (still).</p>
+          <figure aria-hidden="true">
+            <img src="/ridgeline.jpg" alt="" />
+            <figcaption>SNELL 400 <span>35 MM　 ▸ 01</span></figcaption>
+          </figure>
+          <div className="intro">
+            <h2>Digital photos.<br /><em>Film character.</em></h2>
+            <p>Pair a camera recipe with a film stock, then fine-tune the grain, color and focus. Your photos stay on this device.</p>
+            <div className="row">
+              <label className="btn primary file-label">
+                Choose a photo
+                <input
+                  type="file"
+                  className="sr-only"
+                  accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+                  disabled={busy}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = '';
+                    if (f) void openFile(f);
+                  }}
+                />
+              </label>
+              <button
+                type="button"
+                className="btn"
+                disabled={busy}
+                onClick={() => void makeSampleFile().then(openFile, showError)}
+              >
+                {busy ? 'Opening…' : 'Try a sample photo'}
+              </button>
+            </div>
+            <p className="muted">JPEG, PNG or still WebP · Up to 30 MB / 24 MP</p>
+          </div>
         </main>
       ) : (
         <main
@@ -716,7 +724,7 @@ export default function App() {
             )}
             <p className="muted">
               {viewMode === 'depth'
-                ? 'Depth map from Depth Anything V2 Small, on-device. Bright areas are nearer.'
+                ? 'Depth map from a Depth Pro 2 S research derivative, on-device. Bright areas are nearer.'
                 : `${frame ? `${frame.width}×${frame.height} in view` : ''} · tap photo to ${detail ? 'move the detail crop' : settings.lens.enabled && depthAvailable ? 'focus or move detail' : 'move the detail crop (enable it above)'}.`}
             </p>
           </div>

@@ -4,6 +4,7 @@
 //! All pixel buffers are top-down RGBA8, straight alpha, sRGB-encoded at the
 //! boundary; linear straight-alpha `f32` inside.
 
+mod aperture;
 pub mod blur;
 pub mod color;
 pub mod grain;

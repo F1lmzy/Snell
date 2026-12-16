@@ -1,0 +1,93 @@
+title: First-Principles Bug Repro
+description: Investigate from first principles, write a failing reproduction test first, triage, then fix and adversarially review.
+isolation:
+  mode: worktree
+  base: main # no git remote configured in this repo; falls back cleanly to local main
+pacing: { on_hold: wait }
+
+inputs:
+  report:
+    type: string
+    required: true
+
+steps:
+  - id: investigate
+    role:
+      name: bug-detective
+      pacing: { on_hold: wait }
+      prompt: |
+        Investigate this bug report from first principles without assuming the reporter's diagnosis is right:
+        {{ inputs.report }}
+    inputs: [report]
+    outputs:
+      findings: { type: string, description: Investigation report with deterministic reproduction }
+
+  - id: repro_test
+    needs: [investigate]
+    role:
+      name: craftsman
+      pacing: { on_hold: fallback }
+      prompt: |
+        Write a minimal failing test reproducing this bug—do NOT fix the bug yet.
+        Confirm the test fails for the exact reason documented below:
+        {{ inputs.findings }}
+    inputs:
+      findings: "{{ steps.investigate.outputs.findings }}"
+    outputs:
+      repro_summary: { type: string, description: Test path and observed failure }
+
+  - id: triage_gate
+    needs: [repro_test]
+    gate:
+      question: |
+        Failing reproduction test created.
+        - Approve to proceed with the root-cause fix.
+        - Reject if invalid, wontfix, or needs a different reproduction.
+    on:
+      rejected:
+        goto: repro_test
+
+  - id: fix
+    needs: [triage_gate]
+    role:
+      name: craftsman
+      pacing: { on_hold: fallback }
+      prompt: |
+        Fix the underlying root cause so the new reproduction test and full test suite pass.
+        Avoid special-casing the symptom.
+        Investigation report: {{ inputs.findings }}
+        Reproduction: {{ inputs.repro }}
+    inputs:
+      findings: "{{ steps.investigate.outputs.findings }}"
+      repro: "{{ steps.repro_test.outputs.repro_summary }}"
+    outputs:
+      fix_summary: { type: string, description: Root cause and fix summary }
+
+  - id: verify
+    needs: [fix]
+    script: { run: verify.sh }
+    timeout: 30m
+
+  - id: adversarial_review
+    needs: [verify]
+    role:
+      name: adversarial-reviewer
+      pacing: { on_hold: wait }
+      archive_agents: true
+      prompt: |
+        Verify this bug fix resolves the general root cause rather than special-casing the symptom, and check for regressions or missed edge cases.
+        Investigation report: {{ inputs.findings }}
+        Fix summary: {{ inputs.fix_summary }}
+    inputs:
+      findings: "{{ steps.investigate.outputs.findings }}"
+      fix_summary: "{{ steps.fix.outputs.fix_summary }}"
+    outcomes: [ok, changes_requested]
+    on:
+      changes_requested:
+        goto: fix
+        max_loops: 2
+
+  - id: final_verify
+    needs: [adversarial_review]
+    script: { run: verify.sh }
+    timeout: 30m

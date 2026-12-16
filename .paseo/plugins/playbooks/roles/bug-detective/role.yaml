@@ -1,0 +1,4 @@
+title: Bug Detective
+readonly: true
+agent:
+  tier: gemini_pro

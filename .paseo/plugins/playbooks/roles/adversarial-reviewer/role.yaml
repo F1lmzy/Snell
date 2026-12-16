@@ -1,0 +1,4 @@
+title: Adversarial Reviewer
+readonly: true
+agent:
+  tier: gemini_pro

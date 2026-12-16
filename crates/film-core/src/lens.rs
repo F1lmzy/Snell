@@ -4,7 +4,7 @@
 //!   edge, smooth ramp 0.55 -> 1.25, max 0.8 EV attenuation.
 //! * Softness: radial blend toward an alpha-weighted blurred copy.
 //! * Bloom: neutral glow from a smooth bright-region mask.
-//! * Bokeh: banded gather blur keyed to the depth map, composited with a
+//! * Bokeh: aperture scatter keyed to the depth map, composited with a
 //!   protected sharp focus layer. v1 uses a Gaussian band approximation of
 //!   the diaphragm shape (blades/roundness modulate the effective area);
 //!   shaped highlight kernels are a later milestone.
@@ -26,10 +26,7 @@ pub fn vignette_factor(fx: f32, fy: f32, full_w: f32, full_h: f32, amount: f32) 
     2f32.powf(-0.8 * w)
 }
 
-/// Number of blur bands for the bokeh gather kernel.
-pub const BOKEH_BANDS: usize = 6;
-
-/// Geometric (uncapped) blur radius in pixels for normalized depth `d`.
+/// Geometric (capped) blur radius in pixels for normalized depth `d`.
 /// Returns `(radius_px, is_near)`. Zero inside the focus band or for invalid depth.
 pub fn coc_radius(lens: &LensParams, d: f32, short_edge: f32) -> (f32, bool) {
     if !d.is_finite() {
@@ -39,9 +36,7 @@ pub fn coc_radius(lens: &LensParams, d: f32, short_edge: f32) -> (f32, bool) {
     if sep <= lens.focus_range {
         return (0.0, d > lens.focus);
     }
-    // Stopped-down polygons cover slightly less area than a disk.
-    let shape = 0.9 + 0.1 * lens.roundness;
-    let r = lens.radius_scale * short_edge * (sep - lens.focus_range) * shape;
+    let r = lens.radius_scale * short_edge * (sep - lens.focus_range);
     (r.min(lens.max_radius_frac * short_edge).max(0.0), d > lens.focus)
 }
 

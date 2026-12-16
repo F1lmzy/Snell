@@ -22,9 +22,10 @@ used in public preset names; hardware appears in provenance references:
 
 ## Depth model (lazy-loaded, same origin)
 
-- Depth Anything V2 Small INT8 ONNX (Apache-2.0), served from
-  `/models/depth-anything-v2-small-int8/`. Pinned by version + SHA-256 in the
-  model manifest written by `scripts/prepare-assets.mjs`.
+- [Depth Pro 2 S](https://github.com/apple-aiml-research/ml-depth-pro-2) research
+  derivative: 384×384 single-image ONNX with INT8 MatMul weights and no focal-length
+  estimator. Apple Machine Learning Research Model is licensed under the Apple Machine
+  Learning Research Model License Agreement. [License](../web/public/depthpro2-license.txt).
 
 ## Sample photo
 

@@ -2,7 +2,7 @@
 import type { FromDepthWorker, ToDepthWorker } from '../protocol';
 import { RenderError, type DepthClientApi, type DepthProgress, type RenderClientApi } from '../render/clientApi';
 
-export const MODEL_BASE_URL = '/models/depth-anything-v2-small-int8/';
+export const MODEL_BASE_URL = '/models/depthpro2-s-v1/';
 export const ORT_BASE_URL = '/ort/1.31.1/';
 
 export interface DepthMapPreview {
@@ -132,7 +132,7 @@ export class DepthClient implements DepthClientApi {
     await this.load(onProgress);
     if (this.cancelled) throw new RenderError('CANCELLED', true, 'cancelled');
     onProgress({ phase: 'analyze', loaded: 0, total: 1 });
-    const input = await this.render.depthInput(518, 14);
+    const input = await this.render.depthInput(384, 1);
     if (this.cancelled) throw new RenderError('CANCELLED', true, 'cancelled');
     if (this.renderImageId() !== imageId) throw new RenderError('CANCELLED', true, 'image changed');
     const requestId = this.reqSeq++;

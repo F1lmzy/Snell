@@ -85,15 +85,19 @@ A `// @ts-ignore` or a local `film_wasm.d.ts` shim typed with `EngineApi` is fin
 
 ## Depth (Lens mode)
 
-* Model: Depth Anything V2 Small INT8 ONNX (Apache-2.0), served same-origin from
-  `/models/depth-anything-v2-small-int8/manifest.json` (split into < 25 MiB chunks because of
-  Workers' per-asset limit; manifest lists `parts[]`, `size`, `sha256`, `inputName`, `outputName`).
+* Research only: review [Apple's license](../web/public/depthpro2-license.txt) before
+  running `npm run prepare:depth` once (requires git, curl, uv and network access).
+  This stages a Depth Pro 2 S derivative at `/models/depthpro2-s-v1/manifest.json`
+  in 4 MiB chunks. The export uses INT8 MatMul weights with float32 activations and
+  checks inverse depth against PyTorch on Apple's example image. No focal-length
+  estimator or metric distances. Regular builds reuse the ignored local assets;
+  do not deploy them for product development or commercial use.
   ORT runtime files are served from `/ort/1.31.1/` (`ort-wasm-simd-threaded.mjs/.wasm`).
 * `depth.worker.ts`: `import * as ort from 'onnxruntime-web/wasm'`; `ort.env.wasm.wasmPaths = ortBaseUrl`;
   `ort.env.wasm.numThreads = 1` (unless `crossOriginIsolated`); executionProviders `['wasm']`.
   Fetch parts with progress, verify sha256, cache in CacheStorage keyed by model version, concat,
-  create session. INFER: input NCHW float32, ImageNet mean/std normalization, 518 long side
-  (multiple of 14). Output = relative inverse depth (bigger = nearer). Normalize with 2nd/98th
+  create session. INFER: input NCHW float32, ImageNet mean/std normalization, up to 384px long side,
+  edge-padded to 384×384 and cropped back before normalization. Output = relative inverse depth (bigger = nearer). Normalize with 2nd/98th
   percentiles to 0..1 (clamped), NaN for non-finite. RELEASE frees the session.
 * `depthClient.ts`: lazy — created only when the user enables Lens. Flow: LOAD -> DEPTH_INPUT
   (render worker) -> INFER -> SET_DEPTH (render worker). Reject stale imageIds; terminate the

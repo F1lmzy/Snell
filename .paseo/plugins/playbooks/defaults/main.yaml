@@ -1,0 +1,28 @@
+# Repo-wide agent defaults for the Workshop playbooks.
+# Model IDs verified with `list_models` on 2026-12-16 (see TODOs below).
+tiers:
+  # Large-context codebase explorer, bug detective and cross-family adversarial reviewer.
+  # Antigravity is the available Gemini provider on this host.
+  gemini_pro:
+    - { provider: antigravity, model: gemini-4-neon, thinking: high }
+
+  # High-reasoning planner and architectural arbiter.
+  # TODO: the `codex` provider is installed but currently unavailable on this daemon.
+  # Verify the exact model ID with `list_models` once Codex is enabled; gpt-5.5 matches
+  # the installed plugin's own examples.
+  chatgpt_pro:
+    - { provider: pi, model: openai/gpt-6.3-astra, thinking: high }
+
+  # High-allowance parallel workers on OpenCode Go.
+  # TODO: glm-5.3-flash is not exposed by the opencode provider here; swap it in if/when available.
+  go_worker:
+    - { provider: pi, model: opencode-go/deepseek-v4.1-flash, thinking: high}
+
+providers:
+  # An exhausted provider/model is skipped for this long, then tried again.
+  exhausted_for: 1h
+
+# This plugin version has no schema-level "skills" inheritance toggle; these house rules
+# keep specialist steps focused on the repository instead of ambient workspace skills.
+agent_rules:
+  - "Use only skills and helpers relevant to this repository and the assigned role; ignore unrelated ambient skills."

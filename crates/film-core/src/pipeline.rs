@@ -3,7 +3,7 @@
 //! 1. Normalize + correct: decode sRGB, apply Exposure (2^EV) and Warmth.
 //! 2. Lens effects: vignette, edge softness, neutral bloom.
 //! 3. Halation: soft-threshold luminance mask, blurred, warm-tinted add.
-//! 4. Depth bokeh (Lens mode): banded gather blur with protected focus layer.
+//! 4. Depth bokeh (Lens mode): aperture scatter with separate near and far layers.
 //! 5. Stock response: tone curve -> LUT (color) or mono weights + mono tone.
 //! 6. Grain: seeded, anchored, luminance-shaped.
 //! 7. Blend with the corrected base at Strength, clamp, encode, quantize.
@@ -14,7 +14,7 @@
 use crate::blur::{blur_mask, blur_premul, Img};
 use crate::color::{decode, decode_u8, encode_ext, encode_u8, luminance, smoothstep};
 use crate::grain::{cell_px as grain_cell_px, encode_slope};
-use crate::lens::{coc_radius, radial_weight, sample_depth_bilinear, vignette_factor, DepthMap, MaskMap, BOKEH_BANDS};
+use crate::lens::{coc_radius, radial_weight, sample_depth_bilinear, vignette_factor, DepthMap, MaskMap};
 use crate::lut::{apply_lut, Lut};
 use crate::params::{EngineParams, StockKind};
 use crate::tone;
@@ -413,7 +413,7 @@ fn overlay_color(c: [f32; 3], lens: &crate::params::LensParams, d: f32) -> [f32;
     ]
 }
 
-/// Banded bokeh gather blur. Operates in place on the tile.
+/// Depth-dependent aperture scatter. Operates in place on the tile.
 fn apply_bokeh(
     img: &mut Img,
     ctx: &Context,
@@ -430,17 +430,6 @@ fn apply_bokeh(
     let max_r = lens.max_radius_frac * short;
     if max_r <= 0.5 || lens.radius_scale <= 0.0 {
         return;
-    }
-    // Representative radii for bands 1..NB-1 (band 0 = sharp).
-    let mut band_sigma = vec![0.0f32; BOKEH_BANDS];
-    for k in 1..BOKEH_BANDS {
-        band_sigma[k] = max_r * (k as f32) / ((BOKEH_BANDS - 1) as f32) * 0.5;
-    }
-    // Blurred copies (premultiplied pipeline inside blur_premul).
-    let mut bands: Vec<Img> = Vec::with_capacity(BOKEH_BANDS);
-    bands.push(img.clone());
-    for k in 1..BOKEH_BANDS {
-        bands.push(blur_premul(&bands[0], band_sigma[k]));
     }
     let n = inp.w * inp.h;
     let mut radii = vec![0.0f32; n];
@@ -466,35 +455,11 @@ fn apply_bokeh(
                 }
             }
             let dd = sample_depth_bilinear(Some(depth), lens.depth_rect, fx, fy, full_w, full_h);
-            let (r, _) = coc_radius(lens, dd, short);
-            radii[i] = r;
+            let (r, near) = coc_radius(lens, dd, short);
+            radii[i] = if near { -r } else { r };
         }
     }
-    // Composite: trilinear between sharp and band blurs.
-    // amount = f/(BANDS-1); value = lerp(sharp, bandInterp, amount).
-    for ly in 0..inp.h {
-        for lx in 0..inp.w {
-            let i = (ly * inp.w + lx) * 4;
-            let p = ly * inp.w + lx;
-            if protect[p] || radii[p] <= 0.0 {
-                continue;
-            }
-            if img.px[i + 3] <= 0.0 {
-                continue;
-            }
-            let f = (radii[p] / max_r * ((BOKEH_BANDS - 1) as f32))
-                .clamp(0.0, (BOKEH_BANDS - 1) as f32);
-            let k = (f as usize).min(BOKEH_BANDS - 2);
-            let t = f - k as f32;
-            let amount = f / ((BOKEH_BANDS - 1) as f32);
-            for c in 0..3 {
-                let sharp = bands[0].px[i + c];
-                let bk =
-                    bands[k].px[i + c] + (bands[k + 1].px[i + c] - bands[k].px[i + c]) * t;
-                img.px[i + c] = sharp + (bk - sharp) * amount;
-            }
-        }
-    }
+    crate::aperture::render(img, &radii, &protect, lens);
 }
 
 #[cfg(test)]

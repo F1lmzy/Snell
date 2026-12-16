@@ -4,12 +4,12 @@
  *  - web/public/ort/<ver>/        : ORT WASM runtime (mjs + wasm)
  *  - web/public/models/<name>/    : depth model chunks + manifest.json
  *
- * Model source: onnx-community/depth-anything-v2-small INT8 ONNX (Apache-2.0).
+ * Model source: Depth Pro 2 S research derivative (scripts/prepare-depth.sh).
  * Chunks are split to stay under the Workers per-asset size limit.
  * Tolerates offline: warns and skips the model (Lens mode reports it).
  */
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync, mkdirSync, copyFileSync, existsSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, copyFileSync, existsSync, readdirSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -24,7 +24,7 @@ if (!ortVer) throw new Error('onnxruntime-web not in dependencies');
 const CHUNK = 4 * 1024 * 1024;
 
 function splitBuffer(buf, destDir, prefix) {
-  rmSync(destDir, { recursive: true, force: true });
+  // Preserve watched directories: replacing them can leave Vite serving index.html.
   mkdirSync(destDir, { recursive: true });
   const parts = [];
   for (let off = 0, i = 0; off < buf.length; off += CHUNK, i++) {
@@ -37,6 +37,11 @@ function splitBuffer(buf, destDir, prefix) {
     join(destDir, `${prefix}.manifest.json`),
     JSON.stringify({ size: buf.length, sha256: sha, parts }, null, 2) + '\n',
   );
+  for (const name of readdirSync(destDir)) {
+    if (name.startsWith(prefix + '-') && name.endsWith('.bin') && !parts.includes(name)) {
+      unlinkSync(join(destDir, name));
+    }
+  }
   return { size: buf.length, sha256: sha, parts };
 }
 
@@ -56,35 +61,19 @@ function splitBuffer(buf, destDir, prefix) {
   }
 }
 
-// 2. Depth model.
-const MODEL = 'depth-anything-v2-small-int8';
+// 2. Stage only a validated local research export. Keep it for offline rebuilds.
+const MODEL = 'depthpro2-s-v1';
 const destDir = join(root, 'web', 'public', 'models', MODEL);
-
-async function hfPickInt8() {
-  const api = 'https://huggingface.co/api/models/onnx-community/depth-anything-v2-small/tree/main/onnx';
-  const res = await fetch(api);
-  if (!res.ok) throw new Error(`HF api ${res.status}`);
-  const files = await res.json();
-  const cands = files.filter((f) => /int8/i.test(f.path) && f.path.endsWith('.onnx'));
-  if (!cands.length) throw new Error('no int8 onnx found: ' + files.map((f) => f.path).join(', '));
-  cands.sort((a, b) => (a.size ?? 9e15) - (b.size ?? 9e15));
-  return `https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/${cands[0].path}`;
-}
-
-try {
-  const url = await hfPickInt8();
-  console.log(`[prepare:assets] model: ${url}`);
-  const res = await fetch(url);
-  if (!res.ok || !res.body) throw new Error(`download ${res.status}`);
-  const buf = Buffer.from(await res.arrayBuffer());
-  console.log(`[prepare:assets] downloaded ${(buf.length / 1048576).toFixed(1)} MiB`);
-  const man = splitBuffer(buf, destDir, 'part');
-  writeFileSync(
-    join(destDir, 'manifest.json'),
-    JSON.stringify({ name: MODEL, version: 1, size: man.size, sha256: man.sha256, parts: man.parts }, null, 2) + '\n',
-  );
-  console.log(`[prepare:assets] wrote ${man.parts.length} chunk(s) + manifest`);
-} catch (e) {
-  console.warn(`[prepare:assets] model staging skipped: ${e.message}`);
-  console.warn(`[prepare:assets] Lens depth will be unavailable until network access works.`);
+const manifest = join(destDir, 'manifest.json');
+if (process.env.SNELL_DEPTH_ONNX) {
+  const man = splitBuffer(readFileSync(process.env.SNELL_DEPTH_ONNX), destDir, 'part');
+  writeFileSync(manifest, JSON.stringify({
+    name: MODEL, version: 1, ...man,
+    license: '/depthpro2-license.txt',
+    attribution: 'Apple Machine Learning Research Model is licensed under the Apple Machine Learning Research Model License Agreement.',
+    modifications: 'Depth Pro 2 S derivative: single-image 384px ONNX, INT8 MatMul weights, no focal-length estimator.',
+  }, null, 2) + '\n');
+  console.log(`[prepare:assets] staged ${MODEL} in ${man.parts.length} chunks`);
+} else if (!existsSync(manifest)) {
+  console.warn('[prepare:assets] Lens unavailable. Review web/public/depthpro2-license.txt then run npm run prepare:depth for research use.');
 }

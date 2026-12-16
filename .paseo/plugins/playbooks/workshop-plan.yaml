@@ -1,0 +1,46 @@
+title: Workshop Feature Plan
+description: Map the codebase, produce an atomic 3-8 task plan, and wait for human approval.
+pacing: { on_hold: wait }
+
+inputs:
+  feature:
+    type: string
+    required: true
+
+steps:
+  - id: explore
+    role:
+      name: repo-explorer
+      pacing: { on_hold: wait }
+      prompt: |
+        Produce a complete Context Brief for this feature:
+        {{ inputs.feature }}
+    inputs: [feature]
+    outputs:
+      brief: { type: string, description: Complete repo context brief }
+
+  - id: plan
+    needs: [explore]
+    role:
+      name: architect
+      pacing: { on_hold: wait }
+      prompt: |
+        Break this feature into 3–8 atomic, human-reviewable tasks (T1..TN).
+        Feature: {{ inputs.feature }}
+        Context Brief: {{ inputs.brief }}
+    inputs:
+      feature: ~
+      brief: "{{ steps.explore.outputs.brief }}"
+    outputs:
+      plan: { type: string, description: Atomic task list T1..TN with review tiers }
+
+  - id: approve_plan
+    needs: [plan]
+    gate:
+      question: |
+        Review the Context Brief and Task List (T1..TN).
+        - Approve to lock the plan, then launch at most 2–3 independent tasks via Workshop Task.
+        - Reject with feedback to revise the plan.
+    on:
+      rejected:
+        goto: plan

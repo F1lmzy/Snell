@@ -1,6 +1,6 @@
 /**
- * Depth worker: ONNX Runtime Web (WASM EP) inference for Depth Anything V2
- * Small. Model + runtime are same-origin and pinned by manifest SHA-256.
+ * Depth worker: ONNX Runtime Web (WASM EP) inference for Depth Pro 2 S
+ * (research derivative). Model + runtime are same-origin and pinned by manifest SHA-256.
  * Input/output tensor names are discovered at runtime from the session.
  */
 /// <reference lib="webworker" />
@@ -130,37 +130,35 @@ async function infer(
 ) {
   if (!session) throw new Error('no session');
   const t0 = performance.now();
-  const n = width * height;
+  // Fixed-shape export: replicate borders, then crop the prediction back to the photo.
+  const side = 384;
+  if (width > side || height > side) throw new Error('Depth input exceeds model size');
+  const n = side * side;
   const data = new Float32Array(3 * n);
   const mean = [0.485, 0.456, 0.406];
   const std = [0.229, 0.224, 0.225];
   for (let i = 0; i < n; i++) {
-    const r = pixels[i * 4] / 255;
-    const g = pixels[i * 4 + 1] / 255;
-    const b = pixels[i * 4 + 2] / 255;
+    const x = Math.min(width - 1, i % side);
+    const y = Math.min(height - 1, Math.floor(i / side));
+    const offset = (y * width + x) * 4;
+    const r = pixels[offset] / 255;
+    const g = pixels[offset + 1] / 255;
+    const b = pixels[offset + 2] / 255;
     data[i] = (r - mean[0]) / std[0];
     data[n + i] = (g - mean[1]) / std[1];
     data[2 * n + i] = (b - mean[2]) / std[2];
   }
   const inputName = session.inputNames[0];
   const feeds: Record<string, ort.Tensor> = {
-    [inputName]: new ort.Tensor('float32', data, [1, 3, height, width]),
+    [inputName]: new ort.Tensor('float32', data, [1, 3, side, side]),
   };
   const out = await session.run(feeds);
   const first = out[session.outputNames[0]];
-  const raw = first.data as Float32Array;
-  // Output may be [1,1,H,W], [1,H,W] or flat H*W (possibly different res).
-  let ow = width;
-  let oh = height;
-  const dims = first.dims as number[];
-  if (dims.length >= 2) {
-    oh = dims[dims.length - 2];
-    ow = dims[dims.length - 1];
-  }
-  if (raw.length !== ow * oh) {
-    // Unexpected shape: resample by nearest to be safe.
-    ow = width;
-    oh = height;
+  const padded = first.data as Float32Array;
+  if (padded.length !== n) throw new Error('Unexpected depth map size');
+  const raw = new Float32Array(width * height);
+  for (let y = 0; y < height; y++) {
+    raw.set(padded.subarray(y * side, y * side + width), y * width);
   }
   // Robust-percentile normalize inverse depth -> 0 (far) .. 1 (near).
   const finite = Float32Array.from(raw.filter((v) => Number.isFinite(v)));
@@ -178,7 +176,7 @@ async function infer(
     }
   }
   post(
-    { type: 'DEPTH', requestId, imageId, width: ow, height: oh, data: depth, inferMs: performance.now() - t0 },
+    { type: 'DEPTH', requestId, imageId, width, height, data: depth, inferMs: performance.now() - t0 },
     [depth.buffer as ArrayBuffer],
   );
 }

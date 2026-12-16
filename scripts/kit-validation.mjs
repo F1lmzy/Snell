@@ -8,7 +8,6 @@ const num = (v) => typeof v === 'number' && Number.isFinite(v);
 const text = (v) => typeof v === 'string' && v.trim().length > 0;
 
 function checkProfile(p, kind, err) {
-  if (!p || typeof p !== 'object' || Array.isArray(p)) return err(`${kind}: bad profile entry`);
   const label = `${kind} ${text(p.id) ? p.id : '(missing id)'}`;
   if (!text(p.id)) err(`${kind}: bad id`);
   if (!Number.isInteger(p.revision) || p.revision < 1) err(`${label}: bad revision`);
@@ -46,12 +45,12 @@ function checkControls(obj, field, keys, label, err) {
   }
 }
 
-function checkGate(camera, err) {
+function checkGate(camera, label, err) {
   if (camera.gateMm === undefined) return;
   const g = camera.gateMm;
-  if (!g || typeof g !== 'object' || Array.isArray(g)) return err(`camera ${camera.id}: bad gateMm`);
+  if (!g || typeof g !== 'object' || Array.isArray(g)) return err(`${label}: bad gateMm`);
   if (!num(g.width) || g.width <= 0 || !num(g.height) || g.height <= 0) {
-    err(`camera ${camera.id}: gateMm width/height must be positive finite`);
+    err(`${label}: gateMm width/height must be positive finite`);
   }
 }
 
@@ -94,22 +93,26 @@ export function validateKitCatalog(catalog) {
     const index = new Map();
     const seen = new Set();
     for (const p of list) {
+      if (!p || typeof p !== 'object' || Array.isArray(p)) {
+        err(`${kind}: bad profile entry`);
+        continue;
+      }
       checkProfile(p, kind, err);
-      const label = `${kind} ${text(p?.id) ? p.id : '(missing id)'}`;
-      if (text(p?.id)) {
+      const label = `${kind} ${text(p.id) ? p.id : '(missing id)'}`;
+      if (text(p.id)) {
         if (seen.has(p.id)) err(`${kind} ${p.id}: duplicate id (ID-only lookup requires unique ids)`);
         seen.add(p.id);
         index.set(`${p.id}@${p.revision}`, p);
       }
-      checkProvenance(p?.provenance, label, err);
+      checkProvenance(p.provenance, label, err);
       if (kind === 'camera') {
         checkControls(p, 'defaults', ['vignette', 'softness', 'bloom'], label, err);
-        checkGate(p, err);
+        checkGate(p, label, err);
       } else if (kind === 'stock') {
         checkControls(p, 'defaults', ['grain', 'halation'], label, err);
       } else if (kind === 'lens') {
         checkControls(p, 'defaults', ['vignette', 'softness'], label, err);
-        if (p?.stoppedDownDefaults !== undefined) {
+        if (p.stoppedDownDefaults !== undefined) {
           checkControls(p, 'stoppedDownDefaults', ['vignette', 'softness'], label, err);
         }
       }
@@ -117,7 +120,7 @@ export function validateKitCatalog(catalog) {
     indexes[kind] = index;
   }
   for (const r of Array.isArray(catalog?.recipes) ? catalog.recipes : []) {
-    if (!r || typeof r !== 'object') continue;
+    if (!r || typeof r !== 'object' || Array.isArray(r)) continue;
     const label = `recipe ${text(r.id) ? r.id : '(missing id)'}`;
     const camera = checkRef(r.camera, indexes.camera, 'camera', label, err);
     checkRef(r.stock, indexes.stock, 'stock', label, err);

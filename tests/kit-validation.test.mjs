@@ -98,6 +98,20 @@ test('bounded controls reject out-of-range and non-finite values', () => {
   }
 });
 
+test('malformed profile entries report an error without throwing or cascading', () => {
+  const kinds = { cameras: 'camera', stocks: 'stock', recipes: 'recipe', lenses: 'lens' };
+  for (const [key, kind] of Object.entries(kinds)) {
+    for (const bad of [null, [], 'nope', 42]) {
+      const c = fresh();
+      c[key].push(bad);
+      assert.deepEqual(validateKitCatalog(c), [`${kind}: bad profile entry`]);
+    }
+    const c = fresh();
+    c[key] = null;
+    assert.ok(validateKitCatalog(c).includes(`${kind}: collection missing`));
+  }
+});
+
 test('provenance attribution and reference entries are validated', () => {
   const cases = [
     [(c) => { delete c.cameras[0].provenance.author; }, /missing provenance\.author/],

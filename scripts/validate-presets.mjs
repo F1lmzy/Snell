@@ -30,10 +30,10 @@ const recipes = load('recipes.json');
 const lenses = load('lenses.json');
 
 const catalog = {
-  cameras: cameras?.cameras ?? [],
-  stocks: stocks?.stocks ?? [],
-  recipes: recipes?.recipes ?? [],
-  lenses: lenses?.lenses ?? [],
+  cameras: cameras?.cameras,
+  stocks: stocks?.stocks,
+  recipes: recipes?.recipes,
+  lenses: lenses?.lenses,
 };
 errors.push(...validateKitCatalog(catalog));
 
@@ -55,7 +55,8 @@ function checkTone(tone, label) {
   }
 }
 
-for (const s of stocks?.stocks ?? []) {
+for (const s of Array.isArray(stocks?.stocks) ? stocks.stocks : []) {
+  if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
   if (s.kind !== 'color' && s.kind !== 'mono') err(`stock ${s.id}: bad kind`);
   checkTone(s.tone, `stock ${s.id}`);
   const g = s.grain ?? {};
@@ -98,7 +99,8 @@ for (const s of stocks?.stocks ?? []) {
   }
 }
 
-for (const l of lenses?.lenses ?? []) {
+for (const l of Array.isArray(lenses?.lenses) ? lenses.lenses : []) {
+  if (!l || typeof l !== 'object' || Array.isArray(l)) continue;
   if (!num(l.sensorWidthMm) || l.sensorWidthMm <= 0) err(`lens ${l.id}: bad sensorWidthMm`);
   const [f0, f1] = l.focalRangeMm ?? [];
   if (!num(f0) || !num(f1) || f0 <= 0 || f1 < f0) err(`lens ${l.id}: bad focalRangeMm`);

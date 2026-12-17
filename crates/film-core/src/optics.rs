@@ -41,20 +41,15 @@ impl ThinLens {
             && self.max_radius_frac >= 0.0
     }
 
-    /// Signed circle-of-confusion radius on the sensor in millimetres.
-    ///
-    /// `depth` and `focus` are normalized virtual inverse depths in `0..=1`.
-    /// Invalid inputs, out-of-range values and the focus-at-focal-length
-    /// singularity return `0.0`. Negative is foreground, positive background.
-    pub fn signed_coc_mm(&self, depth: f32, focus: f32) -> f32 {
+    fn signed_coc_mm_f64(&self, depth: f32, focus: f32) -> Option<f64> {
         if !self.valid() {
-            return 0.0;
+            return None;
         }
         if !depth.is_finite() || !(0.0..=1.0).contains(&depth) {
-            return 0.0;
+            return None;
         }
         if !focus.is_finite() || !(0.0..=1.0).contains(&focus) {
-            return 0.0;
+            return None;
         }
         let f = self.focal_mm as f64;
         let n = self.f_number as f64;
@@ -63,13 +58,30 @@ impl ThinLens {
         let qf = focus as f64 / near_mm;
         let denom_geom = 1.0 - f * qf;
         if denom_geom <= 0.0 {
-            return 0.0;
+            return None;
         }
         let r_mm = f * f * (qf - q) / (2.0 * n * denom_geom);
         if r_mm.is_finite() {
-            r_mm as f32
+            Some(r_mm)
         } else {
+            None
+        }
+    }
+
+    /// Signed circle-of-confusion radius on the sensor in millimetres.
+    ///
+    /// `depth` and `focus` are normalized virtual inverse depths in `0..=1`.
+    /// Invalid inputs, out-of-range values and the focus-at-focal-length
+    /// singularity return `0.0`. Negative is foreground, positive background.
+    pub fn signed_coc_mm(&self, depth: f32, focus: f32) -> f32 {
+        let r = match self.signed_coc_mm_f64(depth, focus) {
+            Some(r_mm) => r_mm as f32,
+            None => return 0.0,
+        };
+        if !r.is_finite() || r == 0.0 {
             0.0
+        } else {
+            r
         }
     }
 
@@ -83,22 +95,22 @@ impl ThinLens {
         full_w: usize,
         full_h: usize,
     ) -> f32 {
-        if full_w == 0 || full_h == 0 || !self.valid() {
+        if full_w == 0 || full_h == 0 {
             return 0.0;
         }
-        let r_mm = self.signed_coc_mm(depth, focus);
-        if r_mm == 0.0 {
-            return 0.0;
-        }
+        let r_mm = match self.signed_coc_mm_f64(depth, focus) {
+            Some(r_mm) => r_mm,
+            None => return 0.0,
+        };
         let long_edge = full_w.max(full_h) as f64;
         let short_edge = full_w.min(full_h) as f64;
         let px_per_mm = long_edge / self.gate_mm as f64;
         let cap = self.max_radius_frac as f64 * short_edge;
-        let r_px = (r_mm as f64 * px_per_mm).clamp(-cap, cap);
-        if r_px == 0.0 {
+        let r = (r_mm * px_per_mm).clamp(-cap, cap) as f32;
+        if !r.is_finite() || r == 0.0 {
             0.0
         } else {
-            r_px as f32
+            r
         }
     }
 }
@@ -167,17 +179,56 @@ mod tests {
         }
 
         // Focus at or inside the focal length hits the singularity guard.
+        // `near_m = 0.125` is binary exact and `focal_mm = 125` gives
+        // f * qf == 1 exactly for focus 1.0; use depth != focus so the
+        // numerator is non-zero and the denominator guard is exercised.
         let singular = ThinLens {
-            focal_mm: 50.0,
+            focal_mm: 125.0,
             f_number: 2.0,
-            near_m: 0.05,
+            near_m: 0.125,
             gate_mm: 36.0,
             max_radius_frac: 0.1,
         };
-        // f * qf = 50 * (1 / (1000 * 0.05)) = 1, so 1 - f * qf == 0.
-        assert_eq!(singular.signed_coc_px(1.0, 1.0, 3600, 2400), 0.0);
-        let inside = ThinLens { near_m: 0.01, ..singular };
-        assert_eq!(inside.signed_coc_px(1.0, 1.0, 3600, 2400), 0.0);
+        assert_eq!(singular.signed_coc_mm(0.0, 1.0), 0.0);
+        assert_eq!(singular.signed_coc_px(0.0, 1.0, 3600, 2400), 0.0);
+        let inside = ThinLens {
+            near_m: 0.01,
+            focal_mm: 50.0,
+            ..singular
+        };
+        assert_eq!(inside.signed_coc_mm(0.0, 1.0), 0.0);
+        assert_eq!(inside.signed_coc_px(0.0, 1.0, 3600, 2400), 0.0);
+    }
+
+    #[test]
+    fn f32_overflowing_inputs_stay_finite() {
+        // Huge focal length or tiny f-number overflow f32 in signed_coc_mm.
+        let huge_focal = ThinLens {
+            focal_mm: 1e22,
+            f_number: 2.0,
+            near_m: 1.0,
+            gate_mm: 36.0,
+            max_radius_frac: 0.1,
+        };
+        assert_eq!(huge_focal.signed_coc_mm(1.0, 0.0), 0.0);
+        let tiny_aperture = ThinLens {
+            f_number: 1e-39,
+            ..lens(2.0, 0.1)
+        };
+        assert_eq!(tiny_aperture.signed_coc_mm(1.0, 0.5), 0.0);
+        // Pixel conversion clamps the f64 radius to the cap before casting.
+        let clamped = tiny_aperture.signed_coc_px(1.0, 0.5, 3600, 2400);
+        assert!(clamped.is_finite(), "{clamped}");
+        assert_eq!(clamped, -240.0);
+
+        // A pixel radius beyond f32::MAX after the cap also stays finite.
+        let huge_cap = ThinLens {
+            gate_mm: 1e-38,
+            max_radius_frac: 1e36,
+            ..lens(2.0, 0.1)
+        };
+        let r = huge_cap.signed_coc_px(1.0, 0.5, 3600, 2400);
+        assert!(r.is_finite() && r == 0.0, "{r}");
     }
 
     #[test]

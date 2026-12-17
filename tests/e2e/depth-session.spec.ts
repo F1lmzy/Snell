@@ -688,6 +688,72 @@ test('repro: depth-map preview bitmap raced with cancelDepthWork is closed', asy
   expect(closed).toBe(true);
 });
 
+test('repro: live slider drag keeps its in-flight preview across settings ticks', async ({ page }) => {
+  await setupDepthHarness(page);
+  await page.goto('/');
+  // Use a tiny photo so the drag preview finishes well inside the 120 ms throttle window.
+  const pngBase64 = await page.evaluate(() => {
+    const c = document.createElement('canvas');
+    c.width = 64;
+    c.height = 64;
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#4080c0';
+    ctx.fillRect(0, 0, 64, 64);
+    ctx.fillStyle = '#e0a040';
+    ctx.fillRect(16, 16, 32, 32);
+    return c.toDataURL('image/png').split(',')[1];
+  });
+  await page.locator('input[type="file"]').setInputFiles({
+    name: 'tiny.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from(pngBase64, 'base64'),
+  });
+  await expect(page.locator('p[role="status"]')).toContainText('Opened tiny.png');
+  await page.getByRole('button', { name: 'Pocket 35' }).click();
+  await waitPreviewsSettled(page);
+  await page.waitForTimeout(150);
+  const before = await canvasHash(page);
+  await setConfig(page, { frameHold: true });
+  const beforePosts = await page.evaluate(() => (window as any).__harness.renderPosts.length);
+  const result = await page.evaluate(async (n) => {
+    const h = (window as any).__harness;
+    const input = document.querySelector('input[aria-label="Exposure"]') as HTMLInputElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    const set = (v: string) => {
+      setter.call(input, v);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const started = performance.now();
+    set('-1');
+    let preview: any = null;
+    while (!preview) {
+      preview = h.renderPosts.slice(n).find((p: any) => p.type === 'PREVIEW');
+      if (preview) break;
+      if (performance.now() - started > 1000) throw new Error('no PREVIEW posted after slider input');
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    }
+    // Wait until the drag FRAME is ready (held by the proxy), then trigger another
+    // settings tick inside the 120 ms drag throttle window.
+    const frameWait = performance.now();
+    while (h.pendingFrames.length === 0) {
+      if (performance.now() - frameWait > 900) throw new Error('held FRAME never arrived');
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    }
+    const elapsed = performance.now() - preview.postedAt;
+    set('-2');
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    const previews = h.renderPosts.slice(n).filter((p: any) => p.type === 'PREVIEW').length;
+    h.pendingFrames.shift().release();
+    return { previews, elapsed };
+  }, beforePosts);
+  expect(result.elapsed).toBeLessThan(120);
+  expect(result.previews).toBe(1);
+
+  // The released drag FRAME must paint; the later settled FRAME stays held.
+  await page.waitForTimeout(350);
+  expect(await canvasHash(page)).not.toBe(before);
+});
+
 test('repro: clear during in-flight export settles and resets exporting', async ({ page }) => {
   await setupDepthHarness(page);
   const lut = await holdFirstLut(page);

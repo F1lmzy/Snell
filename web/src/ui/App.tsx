@@ -42,6 +42,31 @@ const renderClient = new RenderClient();
 
 type ViewMode = 'after' | 'original' | 'lens' | 'depth';
 
+interface PreviewScope {
+  session: ImageInfo;
+  imageId: number;
+  viewMode: ViewMode;
+  detail: boolean;
+  lensEnabled: boolean;
+  depthAvailable: boolean;
+  depthRun: number;
+  maskRev: number;
+}
+
+function samePreviewScope(a: PreviewScope | null, b: PreviewScope): boolean {
+  return (
+    a !== null &&
+    a.session === b.session &&
+    a.imageId === b.imageId &&
+    a.viewMode === b.viewMode &&
+    a.detail === b.detail &&
+    a.lensEnabled === b.lensEnabled &&
+    a.depthAvailable === b.depthAvailable &&
+    a.depthRun === b.depthRun &&
+    a.maskRev === b.maskRev
+  );
+}
+
 export default function App() {
   const history = useEditorHistory(isCustomized);
   const { settings, revision } = history;
@@ -274,8 +299,15 @@ export default function App() {
 
   // Preview scheduling: immediate throttled drag + debounced settled.
   const dragAt = useRef(0);
+  const previewScopeRef = useRef<PreviewScope | null>(null);
   useEffect(() => {
-    if (!session) return;
+    if (!session) {
+      if (previewScopeRef.current) {
+        previewScopeRef.current = null;
+        previewSeqRef.current++;
+      }
+      return;
+    }
     let dead = false;
     const st = settings;
     const rev = revision;
@@ -287,6 +319,23 @@ export default function App() {
           : viewMode;
     const det = detail;
     const center = detailCenter;
+    const scope: PreviewScope = {
+      session,
+      imageId: renderClient.imageId,
+      viewMode: vm,
+      detail: det,
+      lensEnabled: settings.lens.enabled,
+      depthAvailable,
+      depthRun: depthRunRef.current,
+      maskRev,
+    };
+    if (!samePreviewScope(previewScopeRef.current, scope)) {
+      previewScopeRef.current = scope;
+      // Scope changed (photo, mode, depth/mask/lens state): discard any in-flight
+      // preview from the previous scope. Settings-only changes (live slider drag)
+      // keep earlier previews valid until a newer runPreview supersedes them.
+      previewSeqRef.current++;
+    }
     const now = performance.now();
     let timer = 0;
     if (now - dragAt.current > 120) {
@@ -302,9 +351,6 @@ export default function App() {
     return () => {
       dead = true;
       window.clearTimeout(timer);
-      // Invalidate any in-flight preview scheduled by this effect; a newer effect
-      // (or debounced settled render) will supersede it.
-      previewSeqRef.current++;
     };
   }, [settings, revision, session, viewMode, detail, detailCenter, depthAvailable, maskRev, runPreview]);
 

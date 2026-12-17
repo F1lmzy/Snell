@@ -595,28 +595,6 @@ function taskSample(msg: Extract<ToWorker, { type: 'DEPTH_SAMPLE' }>) {
   }
 }
 
-function clearDepthState(imageId: number) {
-  // Any older SET_DEPTH still waiting in the queue is superseded by this clear.
-  for (let i = queue.length - 1; i >= 0; i--) {
-    const t = queue[i].msg;
-    if (t.type === 'SET_DEPTH' && t.imageId === imageId) queue.splice(i, 1);
-  }
-  if (current && current.imageId === imageId) {
-    try { loaded?.engine.clear_depth(); } catch { /* noop */ }
-  }
-}
-
-function clearMaskState(imageId: number) {
-  // Any older SET_MASK still waiting in the queue is superseded by this clear.
-  for (let i = queue.length - 1; i >= 0; i--) {
-    const t = queue[i].msg;
-    if (t.type === 'SET_MASK' && t.imageId === imageId) queue.splice(i, 1);
-  }
-  if (current && current.imageId === imageId) {
-    try { loaded?.engine.clear_mask(); } catch { /* noop */ }
-  }
-}
-
 function taskDispose(msg: Extract<ToWorker, { type: 'DISPOSE' }>) {
   if (current && current.imageId === msg.imageId) {
     current.preview?.close();
@@ -669,9 +647,17 @@ async function pump() {
           break;
         case 'DEPTH_INPUT': await taskDepthInput(msg); break;
         case 'SET_DEPTH': taskSetDepth(msg); break;
-        case 'CLEAR_DEPTH': loaded?.engine.clear_depth(); break;
+        case 'CLEAR_DEPTH':
+          if (current && current.imageId === msg.imageId) {
+            try { loaded?.engine.clear_depth(); } catch { /* noop */ }
+          }
+          break;
         case 'SET_MASK': taskSetMask(msg); break;
-        case 'CLEAR_MASK': loaded?.engine.clear_mask(); break;
+        case 'CLEAR_MASK':
+          if (current && current.imageId === msg.imageId) {
+            try { loaded?.engine.clear_mask(); } catch { /* noop */ }
+          }
+          break;
         case 'DEPTH_SAMPLE': taskSample(msg); break;
         case 'CANCEL':
           cancelled.add(msg.requestId);
@@ -701,7 +687,7 @@ onmessage = async (ev: MessageEvent<ToWorker>) => {
   if (!loaded) {
     if (msg.type === 'IO_RESULT') return; // nothing awaiting yet
   }
-  if (msg.type === 'CANCEL' || msg.type === 'DISPOSE' || msg.type === 'IO_RESULT' || msg.type === 'CLEAR_DEPTH' || msg.type === 'CLEAR_MASK') {
+  if (msg.type === 'CANCEL' || msg.type === 'DISPOSE' || msg.type === 'IO_RESULT') {
     // Fast-path control messages: handle inline without queue delay.
     if (msg.type === 'CANCEL') {
       cancelled.add(msg.requestId);
@@ -721,14 +707,6 @@ onmessage = async (ev: MessageEvent<ToWorker>) => {
         pendingIo.delete(msg.ioId);
         p.resolve(msg);
       }
-      return;
-    }
-    if (msg.type === 'CLEAR_DEPTH') {
-      clearDepthState(msg.imageId);
-      return;
-    }
-    if (msg.type === 'CLEAR_MASK') {
-      clearMaskState(msg.imageId);
       return;
     }
   }

@@ -21,11 +21,20 @@ export interface ProfileRef {
   revision: number;
 }
 
+export interface GateMm {
+  /** Active gate width in millimetres (> 0). */
+  width: number;
+  /** Active gate height in millimetres (> 0). */
+  height: number;
+}
+
 export interface CameraProfile {
   id: string;
   revision: number;
   name: string;
   description: string;
+  /** Active sensor gate; required when paired with a lens in a recipe. */
+  gateMm?: GateMm;
   /** 0..100 */
   defaults: { vignette: number; softness: number; bloom: number };
   provenance: Provenance;
@@ -55,6 +64,8 @@ export interface Recipe {
   description: string;
   camera: ProfileRef;
   stock: ProfileRef;
+  /** Optional revision-pinned lens pair; its sensor width must match the camera gate. */
+  lens?: ProfileRef;
   provenance: Provenance;
 }
 
@@ -76,6 +87,8 @@ export interface LensProfile {
   minFocusM: number;
   /** 0..100. Replace the camera's vignette/softness while Lens mode is on. */
   defaults: { vignette: number; softness: number };
+  /** 0..100. Override `defaults` when the aperture is stopped down. */
+  stoppedDownDefaults?: { vignette: number; softness: number };
   provenance: Provenance;
 }
 

@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { validateKitCatalog } from './kit-validation.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const errors = [];
@@ -28,14 +29,13 @@ const stocks = load('stocks.json');
 const recipes = load('recipes.json');
 const lenses = load('lenses.json');
 
-const camById = new Map((cameras?.cameras ?? []).map((c) => [`${c.id}@${c.revision}`, c]));
-const stockById = new Map((stocks?.stocks ?? []).map((s) => [`${s.id}@${s.revision}`, s]));
-
-function checkProfile(p, kind) {
-  if (typeof p.id !== 'string' || !p.id) err(`${kind}: bad id`);
-  if (!Number.isInteger(p.revision) || p.revision < 1) err(`${kind} ${p.id}: bad revision`);
-  if (typeof p.name !== 'string' || !p.name) err(`${kind} ${p.id}: bad name`);
-}
+const catalog = {
+  cameras: cameras?.cameras,
+  stocks: stocks?.stocks,
+  recipes: recipes?.recipes,
+  lenses: lenses?.lenses,
+};
+errors.push(...validateKitCatalog(catalog));
 
 function checkTone(tone, label) {
   if (!Array.isArray(tone) || tone.length < 2) return err(`${label}: tone needs >= 2 points`);
@@ -55,22 +55,9 @@ function checkTone(tone, label) {
   }
 }
 
-for (const c of cameras?.cameras ?? []) {
-  checkProfile(c, 'camera');
-  for (const k of ['vignette', 'softness', 'bloom']) {
-    const v = c.defaults?.[k];
-    if (!num(v) || v < 0 || v > 100) err(`camera ${c.id}: defaults.${k} out of 0..100`);
-  }
-  if (!c.provenance?.method) err(`camera ${c.id}: missing provenance.method`);
-}
-
-for (const s of stocks?.stocks ?? []) {
-  checkProfile(s, 'stock');
+for (const s of Array.isArray(stocks?.stocks) ? stocks.stocks : []) {
+  if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
   if (s.kind !== 'color' && s.kind !== 'mono') err(`stock ${s.id}: bad kind`);
-  for (const k of ['grain', 'halation']) {
-    const v = s.defaults?.[k];
-    if (!num(v) || v < 0 || v > 100) err(`stock ${s.id}: defaults.${k} out of 0..100`);
-  }
   checkTone(s.tone, `stock ${s.id}`);
   const g = s.grain ?? {};
   if (!num(g.size) || g.size < 0.5 || g.size > 4) err(`stock ${s.id}: grain.size out of range`);
@@ -112,14 +99,8 @@ for (const s of stocks?.stocks ?? []) {
   }
 }
 
-for (const r of recipes?.recipes ?? []) {
-  checkProfile(r, 'recipe');
-  if (!camById.has(`${r.camera?.id}@${r.camera?.revision}`)) err(`recipe ${r.id}: dangling camera ref`);
-  if (!stockById.has(`${r.stock?.id}@${r.stock?.revision}`)) err(`recipe ${r.id}: dangling stock ref`);
-}
-
-for (const l of lenses?.lenses ?? []) {
-  checkProfile(l, 'lens');
+for (const l of Array.isArray(lenses?.lenses) ? lenses.lenses : []) {
+  if (!l || typeof l !== 'object' || Array.isArray(l)) continue;
   if (!num(l.sensorWidthMm) || l.sensorWidthMm <= 0) err(`lens ${l.id}: bad sensorWidthMm`);
   const [f0, f1] = l.focalRangeMm ?? [];
   if (!num(f0) || !num(f1) || f0 <= 0 || f1 < f0) err(`lens ${l.id}: bad focalRangeMm`);
@@ -129,10 +110,6 @@ for (const l of lenses?.lenses ?? []) {
   if (!Number.isInteger(l.blades) || (l.blades !== 0 && (l.blades < 5 || l.blades > 15))) err(`lens ${l.id}: bad blades`);
   if (!num(l.stoppedDownRoundness) || l.stoppedDownRoundness < 0 || l.stoppedDownRoundness > 1) err(`lens ${l.id}: bad stoppedDownRoundness`);
   if (!num(l.minFocusM) || l.minFocusM <= 0) err(`lens ${l.id}: bad minFocusM`);
-  for (const k of ['vignette', 'softness']) {
-    const v = l.defaults?.[k];
-    if (!num(v) || v < 0 || v > 100) err(`lens ${l.id}: defaults.${k} out of 0..100`);
-  }
 }
 
 if (errors.length) {

@@ -76,6 +76,10 @@ export default function App() {
   const [paint, setPaint] = useState(0);
   const photoBox = useRef<HTMLDivElement>(null);
   const depthRef = useRef<DepthClient | null>(null);
+  const depthRunRef = useRef(0);
+  const tapSeqRef = useRef(0);
+  const previewSeqRef = useRef(0);
+  const lensWasEnabled = useRef(settings.lens.enabled);
   const sessionRef = useRef<ImageInfo | null>(null);
   sessionRef.current = session;
   const settingsRef = useRef(settings);
@@ -89,6 +93,38 @@ export default function App() {
     setAnnounce(`${copy.title}. ${copy.body}`);
   }, []);
 
+  const cancelDepthWork = useCallback(() => {
+    depthRunRef.current++;
+    tapSeqRef.current++;
+    previewSeqRef.current++;
+    depthRef.current?.cancel();
+    renderClient.clearDepth();
+    renderClient.clearMask();
+    maskStore.current = null;
+    depthBmpRef.current?.close();
+    depthBmpRef.current = null;
+    setMaskRev((r) => r + 1);
+    setDepthAvailable(false);
+    setAnalyzing(false);
+    setDepthProgress(null);
+    setPaintMode(null);
+    setViewMode((v) => (v === 'lens' || v === 'depth' ? 'after' : v));
+  }, []);
+
+  // Lens off via checkbox, undo/redo or reset: cancel work and forget the map.
+  useEffect(() => {
+    const was = lensWasEnabled.current;
+    lensWasEnabled.current = settings.lens.enabled;
+    if (was && !settings.lens.enabled) cancelDepthWork();
+  }, [settings.lens.enabled, cancelDepthWork]);
+
+  // Never leave a comparison mode that is no longer valid.
+  useEffect(() => {
+    if (viewMode === 'lens' && (!settings.lens.enabled || !depthAvailable)) setViewMode('after');
+    else if (viewMode === 'depth' && !depthAvailable) setViewMode('after');
+    if (paintMode !== null && (!settings.lens.enabled || !depthAvailable)) setPaintMode(null);
+  }, [viewMode, settings.lens.enabled, depthAvailable, paintMode]);
+
   // Engine capabilities probe.
   useEffect(() => {
     renderClient.capabilities.then(
@@ -98,7 +134,7 @@ export default function App() {
     const off = renderClient.onRestart(() => {
       // Worker crashed: re-open the retained file into a fresh session.
       void (async () => {
-        setDepthAvailable(false);
+        cancelDepthWork();
         setThumbs({});
         try {
           const info = await renderClient.reopenAfterCrash();
@@ -112,7 +148,7 @@ export default function App() {
       })();
     });
     return off;
-  }, [showError]);
+  }, [showError, cancelDepthWork]);
 
   const ctx: ResolveContext = useMemo(
     () => ({
@@ -164,18 +200,30 @@ export default function App() {
 
   const runPreview = useCallback(
     async (purpose: 'drag' | 'settled', st: EditorSettings, rev: number, vm: ViewMode, det: boolean, center: { x: number; y: number } | null) => {
-      if (!sessionRef.current) return;
+      const sess = sessionRef.current;
+      if (!sess) return;
+      const sessionImageId = renderClient.imageId;
+      const seq = ++previewSeqRef.current;
+      const current = () =>
+        previewSeqRef.current === seq && sessionRef.current === sess && renderClient.imageId === sessionImageId;
+      const take = (bitmap: ImageBitmap) => {
+        if (!current()) {
+          bitmap.close();
+          return false;
+        }
+        return true;
+      };
       const c: ResolveContext = {
-        sourceWidth: sessionRef.current.width,
-        sourceHeight: sessionRef.current.height,
-        focal35mm: sessionRef.current.focal35mm,
+        sourceWidth: sess.width,
+        sourceHeight: sess.height,
+        focal35mm: sess.focal35mm,
         depthAvailable: false,
       };
       // depthAvailable is read from a ref to avoid stale closures.
       (c as { depthAvailable: boolean }).depthAvailable = depthRef.current !== null && lastDepthOk.current;
       const s = vm === 'lens' ? resolveLensOnly(st, c) : resolveSettings(st, c);
       const fr = computeFrame(st, c) ?? {
-        x: 0, y: 0, width: sessionRef.current.width, height: sessionRef.current.height,
+        x: 0, y: 0, width: sess.width, height: sess.height,
       };
       try {
         if (det) {
@@ -191,6 +239,7 @@ export default function App() {
               mode: m === 'original' ? 'original' : 'after', purpose,
             });
             if (!res) return;
+            if (!take(res.bitmap)) return;
             if (m === 'original') storeOrig(res.bitmap);
             else storeAfter(res.bitmap);
           }
@@ -203,6 +252,7 @@ export default function App() {
               mode: 'after', purpose,
             });
             if (!res) return;
+            if (!take(res.bitmap)) return;
             storeAfter(res.bitmap);
           }
           if (needOrig) {
@@ -211,11 +261,12 @@ export default function App() {
               mode: 'original', purpose,
             });
             if (!res) return;
+            if (!take(res.bitmap)) return;
             storeOrig(res.bitmap);
           }
         }
       } catch (e) {
-        showError(e);
+        if (current()) showError(e);
       }
     },
     [showError, storeAfter, storeOrig],
@@ -260,12 +311,8 @@ export default function App() {
       try {
         await renderClient.ensureWorker();
         const info = await renderClient.open(file);
-        renderClient.clearDepth();
-        renderClient.clearMask();
-        maskStore.current = null;
-        depthBmpRef.current?.close();
-        depthBmpRef.current = null;
-        setPaintMode(null);
+        // Photo changed: cancel old depth work and drop its cached map.
+        cancelDepthWork();
         setMaskRev(0);
         afterRef.current?.close();
         origRef.current?.close();
@@ -278,8 +325,6 @@ export default function App() {
         setDetail(false);
         setDetailCenter(null);
         setThumbs({});
-        setDepthAvailable(false);
-        depthRef.current?.cancel();
         setAnnounce(`Opened ${file.name}, ${info.width} by ${info.height} pixels. No recipe selected.`);
       } catch (e) {
         showError(e);
@@ -287,7 +332,7 @@ export default function App() {
         setBusy(false);
       }
     },
-    [history, showError],
+    [history, showError, cancelDepthWork],
   );
 
   const clearPhoto = useCallback(() => {
@@ -296,17 +341,15 @@ export default function App() {
     afterRef.current = origRef.current = null;
     if (download) URL.revokeObjectURL(download.url);
     setDownload(null);
+    cancelDepthWork();
     renderClient.clear();
-    depthRef.current?.cancel();
     depthRef.current = null;
-    depthBmpRef.current?.close();
-    depthBmpRef.current = null;
     setSession(null);
+    setViewMode('after');
     setThumbs({});
-    setDepthAvailable(false);
     setDialogOpen(false);
     setAnnounce('Photo cleared. Choose a photo to begin.');
-  }, [download]);
+  }, [download, cancelDepthWork]);
 
   /* ----- thumbnails (canonical recipe defaults, after first frame) ----- */
 
@@ -355,6 +398,16 @@ export default function App() {
   }, []);
 
   const onAnalyze = useCallback(async () => {
+    const sess = sessionRef.current;
+    if (!sess) return;
+    const imageId = renderClient.imageId;
+    const run = ++depthRunRef.current;
+    tapSeqRef.current++;
+    const isCurrent = () =>
+      depthRunRef.current === run &&
+      sessionRef.current === sess &&
+      renderClient.imageId === imageId &&
+      settingsRef.current.lens.enabled;
     setAnalyzing(true);
     setDepthProgress('Preparing…');
     setError(null);
@@ -364,40 +417,42 @@ export default function App() {
       const d = getDepth();
       if (modelSizeMB === null) {
         try {
-          setModelSizeMB((await d.modelSize()) / 1048576);
+          const size = await d.modelSize();
+          if (isCurrent()) setModelSizeMB(size / 1048576);
         } catch { /* size display is best-effort */ }
       }
+      if (!isCurrent()) return;
       const { inferMs } = await d.analyze((p) => {
+        if (!isCurrent()) return;
         if (p.phase === 'download') setDepthProgress(`Downloading depth model… ${p.loaded} / ${p.total} bytes`);
         else if (p.phase === 'init') setDepthProgress('Starting depth model…');
         else setDepthProgress('Analyzing depth…');
       });
+      if (!isCurrent()) return;
       setDepthAvailable(true);
       setDepthProgress(null);
       setAnnounce(`Depth ready in ${(inferMs / 1000).toFixed(1)} seconds. Tap the photo to focus.`);
     } catch (e) {
+      if (!isCurrent()) return;
       setDepthProgress(null);
       showError(e);
     } finally {
-      setAnalyzing(false);
+      if (depthRunRef.current === run) setAnalyzing(false);
     }
   }, [getDepth, modelSizeMB, showError]);
 
   const onLensToggle = useCallback(
     (on: boolean) => {
       commitLens(history, { enabled: on });
-      if (!on) {
-        renderClient.clearDepth();
-        setDepthAvailable(false);
-        if (viewMode === 'lens') setViewMode('after');
-      }
+      if (!on) cancelDepthWork();
     },
-    [history, viewMode],
+    [history, cancelDepthWork],
   );
 
   const onTapPhoto = useCallback(
     async (x: number, y: number) => {
       if (!session || !frame || viewMode === 'depth') return;
+      const tap = ++tapSeqRef.current;
       if (detail) {
         // Recenter the 1:1 crop.
         const bmp = afterRef.current ?? origRef.current;
@@ -414,8 +469,19 @@ export default function App() {
       const fy = (y / bmp.height) * frame.height;
       const u = (frame.x + fx) / session.width;
       const v = (frame.y + fy) / session.height;
+      const sess = session;
+      const imageId = renderClient.imageId;
+      const depthGen = depthRunRef.current;
+      const current = () =>
+        tapSeqRef.current === tap &&
+        depthRunRef.current === depthGen &&
+        sessionRef.current === sess &&
+        renderClient.imageId === imageId &&
+        settingsRef.current.lens.enabled &&
+        lastDepthOk.current;
       try {
         const f = await renderClient.sampleDepth(u, v, 0.02);
+        if (!current()) return;
         if (Number.isFinite(f)) {
           commitLens(history, { focus: Math.min(1, Math.max(0, f)) });
           setAnnounce('Focus updated.');
@@ -423,7 +489,7 @@ export default function App() {
           setAnnounce('No depth at that point. Try another spot.');
         }
       } catch (e) {
-        showError(e);
+        if (current()) showError(e);
       }
     },
     [session, frame, detail, viewMode, settings.lens.enabled, depthAvailable, history, showError],
@@ -481,11 +547,13 @@ export default function App() {
   useEffect(() => {
     if (viewMode !== 'depth' || !depthAvailable || depthBmpRef.current) return;
     let dead = false;
+    const sess = session;
+    const imageId = renderClient.imageId;
     void (async () => {
       const prev = getDepth().depthPreview();
       if (!prev || dead) return;
       const bmp = await createImageBitmap(new ImageData(prev.pixels, prev.width, prev.height));
-      if (dead) {
+      if (dead || sessionRef.current !== sess || renderClient.imageId !== imageId) {
         bmp.close();
         return;
       }
@@ -496,7 +564,7 @@ export default function App() {
     return () => {
       dead = true;
     };
-  }, [viewMode, depthAvailable, paint]);
+  }, [viewMode, depthAvailable, paint, session, getDepth]);
 
   /* ----- export ----- */
 

@@ -10,6 +10,7 @@ pub mod color;
 pub mod grain;
 pub mod lens;
 pub mod lut;
+pub mod optics;
 pub mod params;
 pub mod pipeline;
 pub mod tone;

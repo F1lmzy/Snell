@@ -268,6 +268,11 @@ async function taskOpen(msg: Extract<ToWorker, { type: 'OPEN' }>) {
       mime: (file.type || header.mime).split(';')[0],
       focal35mm, hasAlpha: hasAlphaQuick(decoded.data),
     };
+    // Depth and correction masks belong to the previous image session.
+    try {
+      loaded?.engine.clear_depth();
+      loaded?.engine.clear_mask();
+    } catch { /* noop */ }
     post({
       type: 'READY', requestId, imageId, width, height,
       previewWidth: pvW, previewHeight: pvH,
@@ -573,6 +578,7 @@ function taskSetDepth(msg: Extract<ToWorker, { type: 'SET_DEPTH' }>) {
 
 function taskSetMask(msg: Extract<ToWorker, { type: 'SET_MASK' }>) {
   try {
+    getImage(msg.imageId, 0);
     loaded!.engine.set_mask(msg.width, msg.height, msg.data);
   } catch (e) {
     error(undefined, msg.imageId, e);
@@ -581,10 +587,33 @@ function taskSetMask(msg: Extract<ToWorker, { type: 'SET_MASK' }>) {
 
 function taskSample(msg: Extract<ToWorker, { type: 'DEPTH_SAMPLE' }>) {
   try {
+    getImage(msg.imageId, msg.requestId);
     const v = loaded!.engine.sample_depth(msg.u, msg.v, msg.radius);
     post({ type: 'DEPTH_VALUE', requestId: msg.requestId, imageId: msg.imageId, value: v });
   } catch (e) {
     error(msg.requestId, msg.imageId, e);
+  }
+}
+
+function clearDepthState(imageId: number) {
+  // Any older SET_DEPTH still waiting in the queue is superseded by this clear.
+  for (let i = queue.length - 1; i >= 0; i--) {
+    const t = queue[i].msg;
+    if (t.type === 'SET_DEPTH' && t.imageId === imageId) queue.splice(i, 1);
+  }
+  if (current && current.imageId === imageId) {
+    try { loaded?.engine.clear_depth(); } catch { /* noop */ }
+  }
+}
+
+function clearMaskState(imageId: number) {
+  // Any older SET_MASK still waiting in the queue is superseded by this clear.
+  for (let i = queue.length - 1; i >= 0; i--) {
+    const t = queue[i].msg;
+    if (t.type === 'SET_MASK' && t.imageId === imageId) queue.splice(i, 1);
+  }
+  if (current && current.imageId === imageId) {
+    try { loaded?.engine.clear_mask(); } catch { /* noop */ }
   }
 }
 
@@ -695,11 +724,11 @@ onmessage = async (ev: MessageEvent<ToWorker>) => {
       return;
     }
     if (msg.type === 'CLEAR_DEPTH') {
-      try { loaded?.engine.clear_depth(); } catch { /* noop */ }
+      clearDepthState(msg.imageId);
       return;
     }
     if (msg.type === 'CLEAR_MASK') {
-      try { loaded?.engine.clear_mask(); } catch { /* noop */ }
+      clearMaskState(msg.imageId);
       return;
     }
   }

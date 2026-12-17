@@ -346,6 +346,13 @@ export class RenderClient implements RenderClientApi {
     }
     this.currentImageId = 0;
     this.lastFile = null;
+    // Settle all in-flight work before terminating the worker so callers never hang.
+    const cancelled = new RenderError('CANCELLED', true, 'image cleared');
+    for (const [, r] of this.reqs) r.reject(cancelled);
+    this.reqs.clear();
+    this.thumbSubs.clear();
+    this.progressSubs.clear();
+    this.previewGen++;
     // Terminate the worker to release WASM memory (respawned lazily).
     try {
       this.ioDetach?.();

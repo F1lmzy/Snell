@@ -279,7 +279,12 @@ export default function App() {
     let dead = false;
     const st = settings;
     const rev = revision;
-    const vm = viewMode;
+    const vm: ViewMode =
+      viewMode === 'lens' && (!settings.lens.enabled || !depthAvailable)
+        ? 'after'
+        : viewMode === 'depth' && (!depthAvailable || !settings.lens.enabled)
+          ? 'after'
+          : viewMode;
     const det = detail;
     const center = detailCenter;
     const now = performance.now();
@@ -297,6 +302,9 @@ export default function App() {
     return () => {
       dead = true;
       window.clearTimeout(timer);
+      // Invalidate any in-flight preview scheduled by this effect; a newer effect
+      // (or debounced settled render) will supersede it.
+      previewSeqRef.current++;
     };
   }, [settings, revision, session, viewMode, detail, detailCenter, depthAvailable, maskRev, runPreview]);
 
@@ -549,11 +557,18 @@ export default function App() {
     let dead = false;
     const sess = session;
     const imageId = renderClient.imageId;
+    const run = depthRunRef.current;
     void (async () => {
       const prev = getDepth().depthPreview();
       if (!prev || dead) return;
       const bmp = await createImageBitmap(new ImageData(prev.pixels, prev.width, prev.height));
-      if (dead || sessionRef.current !== sess || renderClient.imageId !== imageId) {
+      if (
+        dead ||
+        depthRunRef.current !== run ||
+        !settingsRef.current.lens.enabled ||
+        sessionRef.current !== sess ||
+        renderClient.imageId !== imageId
+      ) {
         bmp.close();
         return;
       }
@@ -607,8 +622,12 @@ export default function App() {
       setExportProgress(null);
       setAnnounce(`Exported ${res.width} by ${res.height} ${res.mime}. Use the Save link to download.`);
     } catch (e) {
-      const copy = e instanceof RenderError ? errorCopy(e.code) : errorCopy('INTERNAL');
-      setExportError(`${copy.title}. ${copy.body}`);
+      if (e instanceof RenderError && e.code === 'CANCELLED') {
+        setExportProgress(null);
+      } else {
+        const copy = e instanceof RenderError ? errorCopy(e.code) : errorCopy('INTERNAL');
+        setExportError(`${copy.title}. ${copy.body}`);
+      }
     } finally {
       setExporting(false);
     }
@@ -616,11 +635,20 @@ export default function App() {
 
   /* ----- render ----- */
 
-  const draw: { after: ImageBitmap | null; original: ImageBitmap | null; depth: ImageBitmap | null } = {
-    after: afterRef.current,
-    original: origRef.current,
-    depth: depthBmpRef.current,
-  };
+  // Getters read the refs when the canvas effect runs, so a pending paint can
+  // never draw a bitmap that was already replaced and closed.
+  const draw = useMemo(
+    () => ({
+      get after() { return afterRef.current; },
+      get original() { return origRef.current; },
+      get depth() { return depthBmpRef.current; },
+      detail,
+      split: split && !detail && viewMode !== 'depth',
+      splitPos,
+      mode: viewMode,
+    }),
+    [paint, detail, split, splitPos, viewMode],
+  );
 
   return (
     <div className="app">
@@ -705,15 +733,7 @@ export default function App() {
           <div className="photo-col">
             <div className="photo-box" ref={photoBox}>
               <CompareCanvas
-                draw={{
-                  after: draw.after,
-                  original: draw.original,
-                  depth: draw.depth,
-                  detail,
-                  split: split && !detail && viewMode !== 'depth',
-                  splitPos,
-                  mode: viewMode,
-                }}
+                draw={draw}
                 paint={paint}
                 paintMode={detail || viewMode === 'depth' ? null : paintMode}
                 focusableLabel={viewMode === 'depth' ? 'Depth map' : viewMode === 'original' ? 'Original photo' : 'Filtered photo'}

@@ -32,7 +32,7 @@ export class DepthClient implements DepthClientApi {
   private loaded = false;
   /** Monotonic run generation; bumped on every analyze start and cancel. */
   private gen = 0;
-  private progress: { gen: number; cb: (p: DepthProgress) => void } | null = null;
+  private progress: { gen: number; imageId: number; cb: (p: DepthProgress) => void } | null = null;
   private lastDepth: { imageId: number; width: number; height: number; data: Float32Array } | null = null;
 
   constructor(private render: RenderClientApi) {}
@@ -66,6 +66,8 @@ export class DepthClient implements DepthClientApi {
         const m = ev.data;
         if (m.type === 'LOADED') {
           this.loaded = true;
+          // Download progress is finished once the model is loaded.
+          if (this.progress && this.progress.gen === this.gen) this.progress = null;
           const waiters = this.loadWaiters;
           this.loadWaiters = [];
           for (const x of waiters) {
@@ -73,8 +75,9 @@ export class DepthClient implements DepthClientApi {
             else x.reject(new RenderError('CANCELLED', true, 'cancelled'));
           }
         } else if (m.type === 'LOAD_PROGRESS') {
-          if (this.progress && this.progress.gen === this.gen) {
-            this.progress.cb({ phase: 'download', loaded: m.loaded, total: m.total });
+          const p = this.progress;
+          if (p && p.gen === this.gen && p.imageId === this.renderImageId()) {
+            p.cb({ phase: 'download', loaded: m.loaded, total: m.total });
           }
         } else if (m.type === 'DEPTH') {
           const p = this.pending.get(m.requestId);
@@ -152,8 +155,8 @@ export class DepthClient implements DepthClientApi {
     return manifest.size as number;
   }
 
-  private load(onProgress: (p: DepthProgress) => void, gen: number): Promise<void> {
-    this.progress = { gen, cb: onProgress };
+  private load(onProgress: (p: DepthProgress) => void, gen: number, imageId: number): Promise<void> {
+    this.progress = { gen, imageId, cb: onProgress };
     if (this.loaded && this.worker) return Promise.resolve();
     const w = this.ensureWorker();
     const p = new Promise<void>((resolve, reject) => this.loadWaiters.push({ resolve, reject, gen }));
@@ -184,10 +187,12 @@ export class DepthClient implements DepthClientApi {
         old?.terminate();
       } catch { /* noop */ }
     }
-    this.progress = { gen, cb: onProgress };
     const imageId = this.renderImageId();
+    this.progress = { gen, imageId, cb: onProgress };
     try {
-      await this.load(onProgress, gen);
+      await this.load(onProgress, gen, imageId);
+      // Load-phase progress is over; delayed LOAD_PROGRESS must not overwrite analyze status.
+      if (this.progress?.gen === gen) this.progress = null;
       this.assertCurrent(gen, imageId);
       onProgress({ phase: 'analyze', loaded: 0, total: 1 });
       const input = await this.render.depthInput(384, 1);
@@ -223,6 +228,8 @@ export class DepthClient implements DepthClientApi {
   }
 
   release(): void {
+    this.loaded = false;
+    this.progress = null;
     try {
       this.worker?.postMessage({ type: 'RELEASE' } satisfies ToDepthWorker);
     } catch { /* noop */ }

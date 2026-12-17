@@ -22,6 +22,10 @@ providers:
   # An exhausted provider/model is skipped for this long, then tried again.
   exhausted_for: 1h
 
+manager:
+  provider: pi
+  model: deepseek-v4.1-flash
+
 # This plugin version has no schema-level "skills" inheritance toggle; these house rules
 # keep specialist steps focused on the repository instead of ambient workspace skills.
 agent_rules:

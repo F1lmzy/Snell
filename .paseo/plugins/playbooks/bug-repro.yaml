@@ -2,7 +2,7 @@ title: First-Principles Bug Repro
 description: Investigate from first principles, write a failing reproduction test first, triage, then fix and adversarially review.
 isolation:
   mode: worktree
-  base: main # no git remote configured in this repo; falls back cleanly to local main
+  base: main # resolved to a freshly fetched origin/main when available, local main otherwise
 pacing: { on_hold: wait }
 
 inputs:
@@ -66,6 +66,13 @@ steps:
   - id: verify
     needs: [fix]
     script: { run: verify.sh }
+    outputs:
+      error_log: { type: string, description: Last 150 lines of failing check output; empty when all checks pass }
+    outcomes: [ok, failed]
+    on:
+      failed:
+        goto: fix
+        max_loops: 2
     timeout: 30m
 
   - id: adversarial_review
@@ -90,4 +97,15 @@ steps:
   - id: final_verify
     needs: [adversarial_review]
     script: { run: verify.sh }
+    outputs:
+      error_log: { type: string, description: Last 150 lines of failing check output; empty when all checks pass }
+    outcomes: [ok, failed]
+    on:
+      failed:
+        goto: fix
+        max_loops: 2
     timeout: 30m
+
+  - id: publish
+    needs: [adversarial_review]
+    script: { run: publish.sh }

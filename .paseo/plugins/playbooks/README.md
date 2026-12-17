@@ -7,7 +7,7 @@ Workshop-scale multi-agent workflows modeled on Mitchell Hashimoto's software fa
 - **Diff Cap:** Keep each atomic task under **~400 lines** so human review takes less than 5 minutes.
 - **Deterministic Gates:** Always verify with `scripts/verify.sh` (0 LLM tokens): TypeScript typecheck, preset validation, Rust clippy, Rust workspace tests, and Playwright e2e.
 - **Cross-Family Review:** OpenCode Go writes, ChatGPT Pro plans, Gemini Pro explores and adversarially reviews.
-- **Base Branch:** Worktrees branch from local `main` (this repository currently has no git remote).
+- **Base Branch:** Worktrees branch from `origin/main`.
 
 ## Playbooks
 1. `workshop-plan.yaml` — Maps the codebase (Gemini Pro) and breaks a feature into 3–8 atomic tasks (ChatGPT Pro) behind a human approval gate.

@@ -2,8 +2,10 @@ title: Workshop Task
 description: Explore, implement one atomic task, verify, get human approval, adversarially review, then verify again.
 isolation:
   mode: worktree
-  base: main # no git remote configured in this repo; falls back cleanly to local main
+  base: main # resolved to a freshly fetched origin/main when available, local main otherwise
 pacing: { on_hold: wait }
+workspace:
+  archive_with_run: false
 
 manager:
   prompt: |
@@ -42,6 +44,7 @@ steps:
         Task: {{ inputs.task }}
         Context Brief: {{ inputs.brief }}
         If this is a rework attempt after human rejection or adversarial review, resolve every finding directly.
+        If this is a rework attempt after a failed verification, the feedback from the previous round contains the exact lint, typecheck, or test errors; fix every one directly before finishing.
     inputs:
       task: ~
       brief: "{{ steps.explore.outputs.brief }}"
@@ -49,6 +52,13 @@ steps:
   - id: verify
     needs: [implement]
     script: { run: verify.sh }
+    outputs:
+      error_log: { type: string, description: Last 150 lines of failing check output; empty when all checks pass }
+    outcomes: [ok, failed]
+    on:
+      failed:
+        goto: implement
+        max_loops: 2
     timeout: 30m
 
   - id: human_review
@@ -85,4 +95,16 @@ steps:
   - id: final_verify
     needs: [adversarial_review]
     script: { run: verify.sh }
+    outputs:
+      error_log: { type: string, description: Last 150 lines of failing check output; empty when all checks pass }
+    outcomes: [ok, failed]
+    on:
+      failed:
+        goto: implement
+        max_loops: 2
     timeout: 30m
+
+  - id: publish
+    needs: [final_verify]
+    script: { run: publish.sh }
+    timeout: 10m

@@ -6,6 +6,7 @@ Rules:
 - Keep diffs tight and focused—avoid unrelated refactors, formatting churn, or speculative abstractions.
 - Write or update targeted tests covering the new behavior, edge cases, or bug fix.
 - If looping back from a Human Gate rejection or Adversarial Review, address every numbered finding directly without introducing regressions.
+- Before finishing your turn, stage and commit your changes on the current worktree branch with a concise commit message. Do NOT run git push.
 
 End every turn with a 5-bullet **Diff Walkthrough**:
 1. What changed (key files/symbols)

@@ -19,6 +19,8 @@ async function setupDepthHarness(page: Page) {
         inferHold: false,
         inferDelayMs: 0,
         depthValueHold: false,
+        frameHold: false,
+        holdDepthPreview: false,
       },
       depthWorkers: [] as any[],
       renderWorkers: [] as any[],
@@ -27,6 +29,10 @@ async function setupDepthHarness(page: Page) {
       pendingLoads: [] as any[],
       pendingInfers: [] as any[],
       pendingDepthValues: [] as any[],
+      pendingFrames: [] as any[],
+      frameReplies: [] as any[],
+      pendingBitmaps: [] as any[],
+      createdBitmaps: [] as any[],
       releaseLoads() {
         for (const item of h.pendingLoads.splice(0)) {
           item.worker.emit({ type: 'LOADED', backend: 'wasm', cached: false });
@@ -53,6 +59,28 @@ async function setupDepthHarness(page: Page) {
       },
     };
     (window as any).__harness = h;
+
+    const bitmapCloses = new WeakMap<object, { closed: boolean }>();
+    const protoClose = ImageBitmap.prototype.close;
+    ImageBitmap.prototype.close = function (this: ImageBitmap) {
+      const rec = bitmapCloses.get(this);
+      if (rec) rec.closed = true;
+      return protoClose.call(this);
+    };
+    const nativeCreateImageBitmap = (window as any).createImageBitmap.bind(window);
+    (window as any).createImageBitmap = (source: any, ...rest: any[]) => {
+      if (h.config.holdDepthPreview && source instanceof ImageData) {
+        return new Promise((resolve) => {
+          void nativeCreateImageBitmap(source, ...rest).then((bmp: ImageBitmap) => {
+            const rec = { closed: false };
+            bitmapCloses.set(bmp, rec);
+            h.createdBitmaps.push(rec);
+            h.pendingBitmaps.push({ release: () => resolve(bmp) });
+          });
+        });
+      }
+      return nativeCreateImageBitmap(source, ...rest);
+    };
 
     class ListenerTarget {
       private listeners = new Map<string, Set<(ev: any) => void>>();
@@ -143,8 +171,15 @@ async function setupDepthHarness(page: Page) {
         this.inner = new NativeWorker(url, opts);
         h.renderWorkers.push(this);
         this.inner.addEventListener('message', (ev: MessageEvent) => {
+          if (ev.data?.type === 'FRAME') {
+            h.frameReplies.push({ requestId: ev.data.requestId, at: performance.now() });
+          }
           if (ev.data?.type === 'DEPTH_VALUE' && h.config.depthValueHold) {
             h.pendingDepthValues.push({ release: () => this.dispatch('message', ev) });
+            return;
+          }
+          if (ev.data?.type === 'FRAME' && h.config.frameHold) {
+            h.pendingFrames.push({ heldAt: performance.now(), release: () => this.dispatch('message', ev) });
             return;
           }
           this.dispatch('message', ev);
@@ -152,7 +187,20 @@ async function setupDepthHarness(page: Page) {
         this.inner.addEventListener('error', (ev) => this.dispatch('error', ev));
       }
       postMessage(msg: any, transfer?: Transferable[]) {
-        h.renderPosts.push({ workerId: this.id, type: msg.type, requestId: msg.requestId, imageId: msg.imageId });
+        const rec: any = {
+          workerId: this.id,
+          type: msg.type,
+          requestId: msg.requestId,
+          imageId: msg.imageId,
+          postedAt: performance.now(),
+        };
+        if (msg.type === 'PREVIEW') {
+          rec.mode = msg.mode;
+          rec.purpose = msg.purpose;
+          rec.settingsRevision = msg.settingsRevision;
+          rec.stockNull = msg.settings?.engine?.stock === null;
+        }
+        h.renderPosts.push(rec);
         if (transfer?.length) this.inner.postMessage(msg, transfer);
         else this.inner.postMessage(msg);
       }
@@ -201,6 +249,68 @@ const countPosts = (page: Page, kind: 'depth' | 'render', type: string) =>
     },
     [kind, type] as const,
   );
+
+const canvasHash = (page: Page) =>
+  page.evaluate(() => {
+    const canvas = document.querySelector('canvas.photo') as HTMLCanvasElement;
+    const data = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data;
+    let hash = 2166136261;
+    for (let i = 0; i < data.length; i += 4) {
+      hash ^= data[i];
+      hash = Math.imul(hash, 16777619);
+      hash ^= data[i + 1];
+      hash = Math.imul(hash, 16777619);
+      hash ^= data[i + 2];
+      hash = Math.imul(hash, 16777619);
+    }
+    return hash >>> 0;
+  });
+
+const waitPreviewsSettled = async (page: Page) => {
+  await page.waitForTimeout(50);
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const h = (window as any).__harness;
+          const last = h.renderPosts.filter((p: any) => p.type === 'PREVIEW').at(-1);
+          return !!last && last.purpose === 'settled' && h.frameReplies.some((r: any) => r.requestId === last.requestId);
+        }),
+      { timeout: 15_000 },
+    )
+    .toBe(true);
+};
+
+const holdFirstLut = async (page: Page) => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let markHit!: () => void;
+  const hit = new Promise<void>((resolve) => {
+    markHit = resolve;
+  });
+  let first = true;
+  await page.route('**/luts/*.bin', async (route) => {
+    if (first) {
+      first = false;
+      markHit();
+      try {
+        await gate;
+        await route.continue();
+      } catch {
+        /* request aborted by a terminated worker */
+      }
+    } else {
+      try {
+        await route.continue();
+      } catch {
+        /* noop */
+      }
+    }
+  });
+  return { hit, release };
+};
 
 test('delayed or mismatched DEPTH replies are discarded before caching or forwarding', async ({ page }) => {
   const errors: string[] = [];
@@ -389,4 +499,212 @@ test('model/worker failure keeps the film edit, exports film-only, and retries c
   const workersAfter = await page.evaluate(() => (window as any).__harness.depthWorkers.length);
   expect(workersAfter).toBeGreaterThan(workersBefore);
   expect(errors).toEqual([]);
+});
+
+/* ----- failing reproductions for T2 depth scoping defects ----- */
+
+test('repro: fast-path CLEAR_DEPTH overtakes queued SET_DEPTH', async ({ page }) => {
+  await setupDepthHarness(page);
+  const lut = await holdFirstLut(page);
+  await page.goto('/');
+  await openSample(page);
+  await lut.hit;
+
+  // The render worker is busy awaiting a held LUT fetch; queue SET_DEPTH then
+  // shortcut CLEAR_DEPTH on the fast path, exactly like Lens off during a render.
+  await page.evaluate(() => {
+    const h = (window as any).__harness;
+    const proxy = h.renderWorkers.find((w: any) => !w.terminated) ?? h.renderWorkers[0];
+    const imageId = h.renderPosts.find((p: any) => p.type === 'OPEN')?.imageId ?? 1;
+    h.sampleReplies = [];
+    proxy.addEventListener('message', (ev: any) => {
+      if (ev.data?.type === 'DEPTH_VALUE') h.sampleReplies.push(ev.data);
+    });
+    proxy.postMessage({
+      type: 'SET_DEPTH', imageId, width: 4, height: 4, data: new Float32Array(16).fill(0.5),
+    });
+    proxy.postMessage({ type: 'CLEAR_DEPTH', imageId });
+    proxy.postMessage({
+      type: 'DEPTH_SAMPLE', requestId: 900001, imageId, u: 0.5, v: 0.5, radius: 0.02,
+    });
+  });
+  lut.release();
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const h = (window as any).__harness;
+        return h.sampleReplies.find((r: any) => r.requestId === 900001)?.value ?? 'pending';
+      }),
+    { timeout: 15_000 },
+  )
+    .not.toBe('pending');
+  const value = await page.evaluate(() => {
+    const h = (window as any).__harness;
+    return h.sampleReplies.find((r: any) => r.requestId === 900001)?.value;
+  });
+  expect(String(value)).toBe('NaN');
+});
+
+test('repro: Undo lens-off from Lens only does not dispatch a film-stripped preview', async ({ page }) => {
+  await setupDepthHarness(page);
+  await page.goto('/');
+  await openSample(page);
+  await waitPreviewsSettled(page);
+  await page.getByRole('button', { name: 'Pocket 35' }).click();
+  await waitPreviewsSettled(page);
+  await page.getByLabel('Lens blur').check();
+  await waitPreviewsSettled(page);
+  await analyzeSuccess(page);
+  await page.getByRole('button', { name: 'Lens only' }).click();
+  await expect(page.getByRole('button', { name: 'Lens only' })).toHaveAttribute('aria-pressed', 'true');
+  await page.waitForTimeout(300);
+  const before = await page.evaluate(() => (window as any).__harness.renderPosts.length);
+
+  await page.getByRole('button', { name: 'Undo' }).click();
+  await expect(page.getByLabel('Lens blur')).not.toBeChecked();
+  await page.waitForTimeout(250);
+  const stale = await page.evaluate((n) => {
+    const h = (window as any).__harness;
+    return h.renderPosts
+      .slice(n)
+      .filter((p: any) => p.type === 'PREVIEW' && p.stockNull === true);
+  }, before);
+  expect(stale).toEqual([]);
+});
+
+test('repro: superseded drag preview is closed instead of painted during debounce', async ({ page }) => {
+  await setupDepthHarness(page);
+  await page.goto('/');
+  await openSample(page);
+  await waitPreviewsSettled(page);
+  await page.getByRole('button', { name: 'Pocket 35' }).click();
+  await waitPreviewsSettled(page);
+  await page.getByLabel('Lens blur').check();
+  await waitPreviewsSettled(page);
+  await analyzeSuccess(page);
+  await waitPreviewsSettled(page);
+  const before = await canvasHash(page);
+  await setConfig(page, { frameHold: true });
+
+  const beforePosts = await page.evaluate(() => (window as any).__harness.renderPosts.length);
+  await page.getByRole('button', { name: 'Lens only' }).click();
+  const timing = await page.evaluate(async (n) => {
+    const h = (window as any).__harness;
+    const started = performance.now();
+    let preview: any = null;
+    while (!preview) {
+      preview = h.renderPosts.slice(n).find((p: any) => p.type === 'PREVIEW');
+      if (preview) break;
+      if (performance.now() - started > 1000) throw new Error('no PREVIEW posted after Lens only');
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    }
+    const afterBtn = [...document.querySelectorAll('button')].find(
+      (b) => b.textContent === 'After',
+    ) as HTMLButtonElement;
+    const clickAt = performance.now();
+    afterBtn.click();
+    while (afterBtn.getAttribute('aria-pressed') !== 'true') {
+      if (performance.now() - started > 1500) throw new Error('After mode did not commit');
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const frameWait = performance.now();
+    while (h.pendingFrames.length === 0) {
+      if (performance.now() - frameWait > 900) throw new Error('held FRAME never arrived');
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    }
+    const previews = h.renderPosts.slice(n).filter((p: any) => p.type === 'PREVIEW').length;
+    const frame = h.pendingFrames.shift();
+    frame.release();
+    return {
+      effectToClick: clickAt - preview.postedAt,
+      previews,
+    };
+  }, beforePosts);
+  expect(timing.effectToClick).toBeLessThan(120);
+  expect(timing.previews).toBe(1);
+
+  // The 200 ms settled preview is still held; the canvas must keep its old frame.
+  await page.waitForTimeout(400);
+  expect(await canvasHash(page)).toBe(before);
+});
+
+test('repro: delayed LOAD_PROGRESS after LOADED does not overwrite Analyzing status', async ({ page }) => {
+  await setupDepthHarness(page);
+  await page.goto('/');
+  await openSample(page);
+  await waitPreviewsSettled(page);
+  await page.getByLabel('Lens blur').check();
+  await waitPreviewsSettled(page);
+  await setConfig(page, { inferHold: true });
+  await page.getByRole('button', { name: 'Analyze depth' }).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__harness.pendingInfers.length)).toBe(1);
+  await expect(page.getByText('Analyzing depth…', { exact: true })).toBeVisible();
+
+  await page.evaluate(() => {
+    const h = (window as any).__harness;
+    const worker = h.depthWorkers[h.depthWorkers.length - 1];
+    worker.emit({ type: 'LOAD_PROGRESS', loaded: 1, total: 2 });
+  });
+  await page.waitForTimeout(100);
+  await expect(page.getByText(/Downloading depth model/)).toHaveCount(0);
+  await expect(page.getByText('Analyzing depth…', { exact: true })).toBeVisible();
+});
+
+test('repro: depth-map preview bitmap raced with cancelDepthWork is closed', async ({ page }) => {
+  await setupDepthHarness(page);
+  await page.goto('/');
+  await openSample(page);
+  await waitPreviewsSettled(page);
+  await page.getByLabel('Lens blur').check();
+  await waitPreviewsSettled(page);
+  await analyzeSuccess(page);
+  await waitPreviewsSettled(page);
+  await setConfig(page, { holdDepthPreview: true });
+
+  await page.getByRole('button', { name: 'Depth map' }).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__harness.pendingBitmaps.length)).toBe(1);
+  await page.evaluate(() => {
+    const h = (window as any).__harness;
+    const proxy = h.renderWorkers.find((w: any) => !w.terminated);
+    const post = proxy.postMessage.bind(proxy);
+    proxy.postMessage = (msg: any, transfer?: Transferable[]) => {
+      if (msg.type === 'CLEAR_DEPTH' && h.pendingBitmaps.length) {
+        // cancelDepthWork() has bumped depthRunRef; settle createImageBitmap now.
+        h.pendingBitmaps.shift().release();
+      }
+      return post(msg, transfer);
+    };
+  });
+  await page.evaluate(() => {
+    const btn = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Undo') as any;
+    const key = Object.keys(btn).find((k) => k.startsWith('__reactProps$'));
+    btn[key].onClick();
+  });
+  await expect(page.getByLabel('Lens blur')).not.toBeChecked();
+  await expect.poll(() => page.evaluate(() => (window as any).__harness.createdBitmaps.length)).toBeGreaterThan(0);
+  await page.waitForTimeout(100);
+  const closed = await page.evaluate(() => (window as any).__harness.createdBitmaps[0].closed);
+  expect(closed).toBe(true);
+});
+
+test('repro: clear during in-flight export settles and resets exporting', async ({ page }) => {
+  await setupDepthHarness(page);
+  const lut = await holdFirstLut(page);
+  await page.goto('/');
+  await openSample(page);
+  await lut.hit;
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.getByRole('button', { name: 'Export', exact: true }).click();
+  await expect
+    .poll(() => page.evaluate(() => (window as any).__harness.renderPosts.some((p: any) => p.type === 'EXPORT')))
+    .toBe(true);
+  await page.getByRole('button', { name: 'Close' }).click();
+  await page.getByRole('button', { name: 'Clear', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Try a sample photo' })).toBeVisible();
+  lut.release();
+
+  await openSample(page);
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Export', exact: true })).toBeEnabled();
 });

@@ -138,6 +138,7 @@ mod tests {
             roundness: 1.0,
             depth_rect: [0.0, 0.0, 1.0, 1.0],
             overlay: 0.0,
+            thin_lens: None,
         }
     }
     #[test]

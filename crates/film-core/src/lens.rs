@@ -9,6 +9,7 @@
 //!   the diaphragm shape (blades/roundness modulate the effective area);
 //!   shaped highlight kernels are a later milestone.
 
+use crate::optics::ThinLens;
 use crate::params::LensParams;
 
 /// Radial weight 0 at center -> 1 at frame corners of the falloff ramp.
@@ -38,6 +39,30 @@ pub fn coc_radius(lens: &LensParams, d: f32, short_edge: f32) -> (f32, bool) {
     }
     let r = lens.radius_scale * short_edge * (sep - lens.focus_range);
     (r.min(lens.max_radius_frac * short_edge).max(0.0), d > lens.focus)
+}
+
+/// Signed circle-of-confusion radius in output pixels. Negative is foreground,
+/// positive is background. Physical snapshots use the thin-lens contract;
+/// legacy snapshots keep the focus-band radius scaled by the short edge.
+pub fn signed_coc_radius(lens: &LensParams, d: f32, full_w: usize, full_h: usize) -> f32 {
+    if let Some(t) = lens.thin_lens {
+        let thin = ThinLens {
+            focal_mm: t.focal_mm,
+            f_number: t.f_number,
+            near_m: t.near_m,
+            gate_mm: t.gate_width_mm,
+            max_radius_frac: lens.max_radius_frac,
+        };
+        return thin.signed_coc_px(d, lens.focus, full_w, full_h);
+    }
+    let (r, near) = coc_radius(lens, d, full_w.min(full_h) as f32);
+    if r == 0.0 {
+        0.0
+    } else if near {
+        -r
+    } else {
+        r
+    }
 }
 
 /// Bilinear depth sample at normalized depth-map coords. NaN when no valid tap.

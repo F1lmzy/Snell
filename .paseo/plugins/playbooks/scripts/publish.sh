@@ -25,6 +25,6 @@ git push -u origin "$BRANCH"
 # Open a draft PR automatically if gh CLI is available (skip if one already exists)
 if command -v gh >/dev/null 2>&1; then
   if ! gh pr view "$BRANCH" >/dev/null 2>&1; then
-    gh pr create --draft --fill --head "$BRANCH"
+    gh pr create --draft --fill --base "${PLAYBOOK_PUBLISH_BASE:-main}" --head "$BRANCH"
   fi
 fi

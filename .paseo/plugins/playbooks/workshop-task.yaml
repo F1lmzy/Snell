@@ -2,7 +2,7 @@ title: Workshop Task
 description: Explore, implement one atomic task, verify, get human approval, adversarially review, then verify again.
 isolation:
   mode: worktree
-  base: main # resolved to a freshly fetched origin/main when available, local main otherwise
+  base: workshop/lens-sim-m1 # integration branch for M1 stacked tasks
 pacing: { on_hold: wait }
 workspace:
   archive_with_run: false

@@ -214,6 +214,7 @@ mod tests {
             roundness: 1.0,
             depth_rect: [0.0, 0.0, 1.0, 1.0],
             overlay: 0.0,
+            thin_lens: None,
         };
         assert_eq!(coc_radius(&lens, 0.6, 1000.0).0, 0.0);
         assert_eq!(coc_radius(&lens, f32::NAN, 1000.0).0, 0.0);

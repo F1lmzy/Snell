@@ -14,7 +14,9 @@
 use crate::blur::{blur_mask, blur_premul, Img};
 use crate::color::{decode, decode_u8, encode_ext, encode_u8, luminance, smoothstep};
 use crate::grain::{cell_px as grain_cell_px, encode_slope};
-use crate::lens::{coc_radius, radial_weight, sample_depth_bilinear, vignette_factor, DepthMap, MaskMap};
+use crate::lens::{
+    radial_weight, sample_depth_bilinear, signed_coc_radius, vignette_factor, DepthMap, MaskMap,
+};
 use crate::lut::{apply_lut, Lut};
 use crate::params::{EngineParams, StockKind};
 use crate::tone;
@@ -34,27 +36,32 @@ pub struct Rect {
     pub h: usize,
 }
 
+/// Exact blur support per side: six box passes of radius round(sigma).
+fn blur_support(sigma: f32) -> f32 {
+    6.0 * sigma.round().max(0.0)
+}
+
 /// Input margin (px) required around an output tile for these params at this
-/// render size: sum of the 3-sigma supports on the longest dependent chain
-/// plus the bokeh cap, plus 2 px of slack.
+/// render size: sum of the exact supports on the dependent filter chain
+/// (softness, bloom, halation) plus the capped bokeh radius and 2 px slack.
 pub fn margin(params: &EngineParams, full_w: usize, full_h: usize) -> usize {
     let short = full_w.min(full_h) as f32;
     let mut m = 0.0f32;
     if params.softness > 0.0 {
-        m += 3.0 * 0.0015 * short * params.softness;
+        m += blur_support(0.0015 * short * params.softness);
     }
     if params.bloom > 0.0 {
-        m += 3.0 * 0.003 * short * params.bloom;
+        m += blur_support(0.003 * short * params.bloom + 0.75);
     }
     if params.halation > 0.0 {
         if let Some(s) = params.stock.as_ref() {
             if s.halation_gain > 0.0 {
-                m += 3.0 * 0.005 * short;
+                m += blur_support((0.005 * short).max(0.75));
             }
         }
     }
     if let Some(lens) = params.lens.as_ref() {
-        m += lens.max_radius_frac * short + 3.0 * (lens.max_radius_frac * short * 0.5);
+        m += (lens.max_radius_frac * short).ceil();
     }
     m.ceil() as usize + 2
 }
@@ -133,7 +140,8 @@ pub fn render_tile(
         let mut mask = vec![0.0f32; n];
         for i in 0..n {
             let c = [img.px[i * 4], img.px[i * 4 + 1], img.px[i * 4 + 2], 1.0];
-            mask[i] = smoothstep(0.70, 1.15, luminance(&c));
+            let a = img.px[i * 4 + 3].clamp(0.0, 1.0);
+            mask[i] = smoothstep(0.70, 1.15, luminance(&c)) * a;
         }
         let bm = blur_mask(&mask, inp.w, inp.h, 0.003 * short * params.bloom + 0.75);
         let g = 0.12 * params.bloom;
@@ -142,6 +150,15 @@ pub fn render_tile(
             img.px[i * 4] += add;
             img.px[i * 4 + 1] += add;
             img.px[i * 4 + 2] += add;
+        }
+    }
+
+    // Physical bokeh runs once before stock halation; legacy stays after it.
+    let lens = params.lens.as_ref();
+    let physical_bokeh = lens.map_or(false, |l| l.thin_lens.is_some());
+    if physical_bokeh {
+        if let Some(lens) = lens {
+            apply_bokeh(&mut img, ctx, lens, inp, full_w, full_h);
         }
     }
 
@@ -159,7 +176,8 @@ pub fn render_tile(
                         img.px[i * 4 + 2],
                         1.0,
                     ];
-                    mask[i] = smoothstep(0.65, 1.15, luminance(&c));
+                    let a = img.px[i * 4 + 3].clamp(0.0, 1.0);
+                    mask[i] = smoothstep(0.65, 1.15, luminance(&c)) * a;
                 }
                 let bm = blur_mask(&mask, inp.w, inp.h, (0.005 * short).max(0.75));
                 let g = stock.halation_gain * params.halation;
@@ -174,9 +192,11 @@ pub fn render_tile(
         }
     }
 
-    // 4. Depth bokeh (Lens mode).
-    if let Some(lens) = params.lens.as_ref() {
-        apply_bokeh(&mut img, ctx, lens, inp, full_w_f, full_h_f, short);
+    // 4. Legacy depth bokeh (Lens mode).
+    if !physical_bokeh {
+        if let Some(lens) = lens {
+            apply_bokeh(&mut img, ctx, lens, inp, full_w, full_h);
+        }
     }
 
     // Resolve the stock LUT once per tile.
@@ -250,15 +270,7 @@ pub fn render_tile(
                     if lens.overlay > 0.0 {
                         let fx = (inp.x + lx) as f32 + 0.5;
                         let fy = (inp.y + ly) as f32 + 0.5;
-                        let d = sample_depth_bilinear(
-                            ctx.depth,
-                            lens.depth_rect,
-                            fx,
-                            fy,
-                            full_w_f,
-                            full_h_f,
-                        );
-                        c = overlay_color(c, lens, d);
+                        c = overlay_color(c, lens, ctx, fx, fy, full_w, full_h);
                     }
                 }
                 [c[0].max(0.0), c[1].max(0.0), c[2].max(0.0)]
@@ -392,15 +404,57 @@ fn hash2(ix: i64, iy: i64, seed: u32, channel: u32) -> f32 {
     ((z >> 40) as f32) / 16_777_216.0
 }
 
+/// Resolve one frame pixel into `(signed_radius, protected, valid_depth)`.
+fn lens_pixel_sample(
+    ctx: &Context,
+    lens: &crate::params::LensParams,
+    fx: f32,
+    fy: f32,
+    full_w: usize,
+    full_h: usize,
+) -> (f32, bool, bool) {
+    let depth = match ctx.depth {
+        Some(d) => d,
+        None => return (0.0, false, false),
+    };
+    let fw = full_w as f32;
+    let fh = full_h as f32;
+    let max_r = lens.max_radius_frac * full_w.min(full_h) as f32;
+    let rect = lens.depth_rect;
+    let u = rect[0] + (fx / fw) * (rect[2] - rect[0]);
+    let v = rect[1] + (fy / fh) * (rect[3] - rect[1]);
+    if let Some(m) = ctx.mask {
+        match m.nearest(u, v) {
+            1 => return (0.0, true, true),
+            2 => return (max_r, false, true),
+            _ => {}
+        }
+    }
+    let d = sample_depth_bilinear(Some(depth), rect, fx, fy, fw, fh);
+    let valid = d.is_finite() && (lens.thin_lens.is_none() || (0.0..=1.0).contains(&d));
+    if !valid {
+        return (0.0, false, false);
+    }
+    (signed_coc_radius(lens, d, full_w, full_h), false, true)
+}
+
 /// Focus overlay: green = in focus, blue = far, red = near.
-fn overlay_color(c: [f32; 3], lens: &crate::params::LensParams, d: f32) -> [f32; 3] {
-    if !d.is_finite() {
+fn overlay_color(
+    c: [f32; 3],
+    lens: &crate::params::LensParams,
+    ctx: &Context,
+    fx: f32,
+    fy: f32,
+    full_w: usize,
+    full_h: usize,
+) -> [f32; 3] {
+    let (r, protect, valid) = lens_pixel_sample(ctx, lens, fx, fy, full_w, full_h);
+    if !valid {
         return c;
     }
-    let sep = (d - lens.focus).abs();
-    let target = if sep <= lens.focus_range {
+    let target = if protect || r.abs() < 1.0 {
         [0.1, 0.9, 0.2]
-    } else if d > lens.focus {
+    } else if r < 0.0 {
         [0.9, 0.2, 0.15]
     } else {
         [0.15, 0.35, 0.95]
@@ -419,16 +473,12 @@ fn apply_bokeh(
     ctx: &Context,
     lens: &crate::params::LensParams,
     inp: &Rect,
-    full_w: f32,
-    full_h: f32,
-    short: f32,
+    full_w: usize,
+    full_h: usize,
 ) {
-    let depth = match ctx.depth {
-        Some(d) => d,
-        None => return,
-    };
-    let max_r = lens.max_radius_frac * short;
-    if max_r <= 0.5 || lens.radius_scale <= 0.0 {
+    let max_r = lens.max_radius_frac * full_w.min(full_h) as f32;
+    let physical = lens.thin_lens.is_some();
+    if ctx.depth.is_none() || max_r <= 0.5 || (!physical && lens.radius_scale <= 0.0) {
         return;
     }
     let n = inp.w * inp.h;
@@ -438,25 +488,10 @@ fn apply_bokeh(
         for lx in 0..inp.w {
             let fx = (inp.x + lx) as f32 + 0.5;
             let fy = (inp.y + ly) as f32 + 0.5;
-            let u = lens.depth_rect[0] + (fx / full_w) * (lens.depth_rect[2] - lens.depth_rect[0]);
-            let v = lens.depth_rect[1] + (fy / full_h) * (lens.depth_rect[3] - lens.depth_rect[1]);
             let i = ly * inp.w + lx;
-            if let Some(m) = ctx.mask {
-                match m.nearest(u, v) {
-                    1 => {
-                        protect[i] = true;
-                        continue;
-                    }
-                    2 => {
-                        radii[i] = max_r;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            let dd = sample_depth_bilinear(Some(depth), lens.depth_rect, fx, fy, full_w, full_h);
-            let (r, near) = coc_radius(lens, dd, short);
-            radii[i] = if near { -r } else { r };
+            let (r, p, _) = lens_pixel_sample(ctx, lens, fx, fy, full_w, full_h);
+            radii[i] = r;
+            protect[i] = p;
         }
     }
     crate::aperture::render(img, &radii, &protect, lens);
@@ -479,6 +514,21 @@ mod tests {
             stock: None,
             seed: 1,
             lens: None,
+        }
+    }
+
+    fn color_stock() -> crate::params::StockParams {
+        crate::params::StockParams {
+            kind: StockKind::Color,
+            lut_id: None,
+            tone: vec![[0.0, 0.0], [1.0, 1.0]],
+            mono_weights: None,
+            grain_size: 1.5,
+            grain_amplitude: 0.0,
+            grain_response: [1.0, 1.0, 1.0],
+            grain_color: 0.0,
+            halation_tint: [1.0, 0.24, 0.07],
+            halation_gain: 0.22,
         }
     }
 
@@ -765,5 +815,213 @@ mod tests {
         let near = out[((28 * w) + 28) * 4] as i32;
         let far = out[((8 * w) + 8) * 4] as i32;
         assert!(near >= far, "near {near} far {far}");
+    }
+    #[test]
+    fn physical_tiling_and_native_detail_match_full_frame() {
+        use crate::params::{LensParams, ThinLensParams};
+        let lens = LensParams {
+            focus: 0.55,
+            focus_range: 0.1,
+            radius_scale: 0.0, // physical path must not use the legacy guard
+            max_radius_frac: 0.015,
+            blades: 6,
+            blade_rotation: 0.2,
+            roundness: 0.9,
+            depth_rect: [0.08, 0.06, 0.82, 0.92],
+            overlay: 0.0,
+            thin_lens: Some(ThinLensParams {
+                focal_mm: 50.0,
+                f_number: 2.0,
+                gate_width_mm: 36.0,
+                near_m: 1.5,
+            }),
+        };
+        let p = EngineParams {
+            exposure_ev: 0.15,
+            vignette: 0.4,
+            softness: 1.0,
+            bloom: 0.5,
+            halation: 0.9,
+            stock: Some(color_stock()),
+            lens: Some(lens),
+            ..neutral_params()
+        }
+        .sanitized();
+        let (w, h) = (1024, 768);
+        let mut input = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                if x < 32 || y < 32 || x >= w - 20 || y >= h - 20 {
+                    // Transparent edges carry nonzero RGB to prove no leaks.
+                    input[i..i + 3].copy_from_slice(&[255, 60, 30]);
+                } else {
+                    input[i + 3] = 255;
+                    let rgb = if (470..550).contains(&x) && (160..600).contains(&y) {
+                        [255, 252, 240]
+                    } else {
+                        [(20 + x * 170 / w) as u8, (30 + y * 140 / h) as u8, 80]
+                    };
+                    input[i..i + 3].copy_from_slice(&rgb);
+                }
+            }
+        }
+        let (mw, mh) = (128, 96);
+        let mut depth_data = vec![0.0f32; mw * mh];
+        let mut mask_data = vec![0u8; mw * mh];
+        for y in 0..mh {
+            for x in 0..mw {
+                let v = y as f32 / mh as f32;
+                depth_data[y * mw + x] = if x >= mw / 2 { 0.95 } else { 0.15 + 0.25 * v };
+                if (64..72).contains(&x) && (60..68).contains(&y) {
+                    depth_data[y * mw + x] = f32::NAN;
+                }
+                if (20..28).contains(&x) {
+                    mask_data[y * mw + x] = 1;
+                } else if (90..98).contains(&x) {
+                    mask_data[y * mw + x] = 2;
+                }
+            }
+        }
+        let depth = DepthMap::new(mw, mh, depth_data).unwrap();
+        let mask = MaskMap::new(mw, mh, mask_data).unwrap();
+        let ctx = Context {
+            luts: &HashMap::new(),
+            depth: Some(&depth),
+            mask: Some(&mask),
+        };
+        let m = margin(&p, w, h);
+        let region = |ox: usize, oy: usize, ow: usize, oh: usize, mg: usize| {
+            let ix = ox.saturating_sub(mg);
+            let iy = oy.saturating_sub(mg);
+            let iw = (ox + ow + mg).min(w) - ix;
+            let ih = (oy + oh + mg).min(h) - iy;
+            let mut tile_in = vec![0u8; iw * ih * 4];
+            for ty in 0..ih {
+                let s = ((iy + ty) * w + ix) * 4;
+                let d = ty * iw * 4;
+                tile_in[d..d + iw * 4].copy_from_slice(&input[s..s + iw * 4]);
+            }
+            render_tile(
+                &ctx,
+                &p,
+                w,
+                h,
+                &Rect { x: ix, y: iy, w: iw, h: ih },
+                &tile_in,
+                &Rect { x: ox, y: oy, w: ow, h: oh },
+            )
+        };
+        let whole = region(0, 0, w, h, 0);
+        let mut tiled = vec![0u8; w * h * 4];
+        for y in (0..h).step_by(512) {
+            for x in (0..w).step_by(512) {
+                let (ow, oh) = (512.min(w - x), 512.min(h - y));
+                let o = region(x, y, ow, oh, m);
+                for ty in 0..oh {
+                    let s = ty * ow * 4;
+                    let d = ((y + ty) * w + x) * 4;
+                    tiled[d..d + ow * 4].copy_from_slice(&o[s..s + ow * 4]);
+                }
+            }
+        }
+        let worst = whole.iter().zip(&tiled).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst <= 1, "tiled vs full worst {worst}");
+        let (cx, cy, cw, ch) = (140, 100, 360, 260);
+        let detail = region(cx, cy, cw, ch, m);
+        let mut worst_detail = 0u8;
+        for y in 0..ch {
+            let a = &whole[((cy + y) * w + cx) * 4..][..cw * 4];
+            let b = &detail[y * cw * 4..][..cw * 4];
+            for (x, y) in a.iter().zip(b) {
+                worst_detail = worst_detail.max(x.abs_diff(*y));
+            }
+        }
+        assert!(worst_detail <= 1, "detail vs full worst {worst_detail}");
+    }
+
+    #[test]
+    fn physical_overlay_and_transparent_edges_respect_masks() {
+        use crate::params::{LensParams, ThinLensParams};
+        let lens = LensParams {
+            focus: 0.5,
+            focus_range: 0.2,
+            radius_scale: 0.0,
+            max_radius_frac: 0.04,
+            blades: 0,
+            blade_rotation: 0.0,
+            roundness: 1.0,
+            depth_rect: [0.0, 0.0, 1.0, 1.0],
+            overlay: 1.0,
+            thin_lens: Some(ThinLensParams {
+                focal_mm: 200.0,
+                f_number: 2.8,
+                gate_width_mm: 36.0,
+                near_m: 1.5,
+            }),
+        };
+        let depth = DepthMap::new(2, 1, vec![1.0, 0.5]).unwrap();
+        let mask = MaskMap::new(2, 1, vec![0, 1]).unwrap(); // right protected
+        let luts = HashMap::new();
+        let ctx = Context {
+            luts: &luts,
+            depth: Some(&depth),
+            mask: Some(&mask),
+        };
+        let base = [0.2, 0.2, 0.2];
+        let near = overlay_color(base, &lens, &ctx, 25.0, 50.0, 100, 100);
+        assert!(near[0] > near[1], "near should tint red: {near:?}");
+        let prot = overlay_color(base, &lens, &ctx, 75.0, 50.0, 100, 100);
+        assert!(prot[1] > prot[0], "protected should tint green: {prot:?}");
+        let force = MaskMap::new(2, 1, vec![2, 0]).unwrap();
+        let ctx_force = Context {
+            luts: &luts,
+            depth: Some(&depth),
+            mask: Some(&force),
+        };
+        let forced = overlay_color(base, &lens, &ctx_force, 25.0, 50.0, 100, 100);
+        assert!(forced[2] > forced[0], "forced blur should tint blue: {forced:?}");
+        let nan_depth = DepthMap::new(1, 1, vec![f32::NAN]).unwrap();
+        let ctx_nan = Context {
+            luts: &luts,
+            depth: Some(&nan_depth),
+            mask: None,
+        };
+        assert_eq!(overlay_color(base, &lens, &ctx_nan, 50.0, 50.0, 100, 100), base);
+
+        // Halation/bloom from transparent pixels with nonzero RGB must not leak.
+        let make = |clear: u8| {
+            let mut v = vec![0u8; 48 * 48 * 4];
+            for px in v.chunks_exact_mut(4) {
+                px[0] = clear;
+                px[1] = clear / 2;
+                px[2] = clear / 3;
+            }
+            for y in 16..32 {
+                for x in 16..32 {
+                    let i = (y * 48 + x) * 4;
+                    v[i..i + 4].copy_from_slice(&[240, 240, 240, 255]);
+                }
+            }
+            v
+        };
+        let p = EngineParams {
+            bloom: 1.0,
+            halation: 1.0,
+            stock: Some(color_stock()),
+            lens: Some(lens),
+            ..neutral_params()
+        }
+        .sanitized();
+        let ctx = Context {
+            luts: &luts,
+            depth: Some(&DepthMap::new(1, 1, vec![0.9]).unwrap()),
+            mask: None,
+        };
+        let (w, h) = (48, 48);
+        let full = Rect { x: 0, y: 0, w, h };
+        let a = render_tile(&ctx, &p, w, h, &full, &make(0), &full);
+        let b = render_tile(&ctx, &p, w, h, &full, &make(255), &full);
+        assert_eq!(a, b);
     }
 }

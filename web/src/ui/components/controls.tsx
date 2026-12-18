@@ -1,6 +1,11 @@
 import type { CSSProperties, ReactNode } from 'react';
-import { catalog } from '../../presets/catalog';
-import { defaultValue, effectiveValue, equivalentFocal } from '../../presets/resolve';
+import { catalog, findCamera } from '../../presets/catalog';
+import {
+  DEFAULT_VIRTUAL_NEAR_M,
+  defaultValue,
+  effectiveValue,
+  equivalentFocal,
+} from '../../presets/resolve';
 import type { EditorSettings, OverrideKey, Rect } from '../../presets/types';
 
 /* ---------- primitives ---------- */
@@ -196,6 +201,21 @@ export function LensPanel(props: {
   const lens = settings.lens;
   const profile = catalog.lenses.find((l) => l.id === lens.profileId) ?? catalog.lenses[0];
   const isZoom = profile.focalRangeMm[0] !== profile.focalRangeMm[1];
+  const isPhysical = profile.optics === 'thinLens';
+  const pairedLens = catalog.recipes.find((r) => r.id === settings.recipeId)?.lens;
+  const gate = findCamera(settings.cameraId)?.gateMm;
+  const formatLabel =
+    gate && Math.abs(gate.width - profile.sensorWidthMm) < 1e-6
+      ? `${gate.width}×${gate.height} mm`
+      : `${profile.sensorWidthMm} mm sensor width`;
+  const nearFloor = Math.max(profile.minFocusM, (lens.focalMm * 1.05) / 1000);
+  const nearM = Math.max(lens.nearM ?? DEFAULT_VIRTUAL_NEAR_M, nearFloor);
+  const virtualFocus =
+    lens.focus === null
+      ? 'tap the photo'
+      : lens.focus <= 0.01 || nearM / lens.focus > 50
+        ? '∞'
+        : `${(nearM / lens.focus).toFixed(1)} m`;
   return (
     <section className="panel" aria-label="Lens simulation">
       <div className="row">
@@ -213,6 +233,11 @@ export function LensPanel(props: {
           </span>
         )}
       </div>
+      {pairedLens && pairedLens.id === lens.profileId && !lens.enabled && (
+        <p className="muted">
+          Kit lens paired. Turn on Lens blur → Analyze depth to simulate its optics.
+        </p>
+      )}
       {lens.enabled && (
         <>
           {!depthAvailable && (
@@ -251,6 +276,11 @@ export function LensPanel(props: {
               ))}
             </select>
           </label>
+          {isPhysical && (
+            <p className="muted">
+              {`Format: ${formatLabel} · Actual focal length: ${Math.round(lens.focalMm)} mm · f-number: f/${lens.aperture.toFixed(1)}`}
+            </p>
+          )}
           {isZoom && (
             <Slider
               label="Focal length"
@@ -273,6 +303,19 @@ export function LensPanel(props: {
             onLive={(v) => props.onChange({ aperture: v })}
             onCommit={(v) => props.onCommitLens({ aperture: v })}
           />
+          {isPhysical && (
+            <Slider
+              label="Virtual nearest distance"
+              value={Number(nearM.toFixed(2))}
+              min={Number(nearFloor.toFixed(2))}
+              max={10}
+              step={0.05}
+              display={`${Number(nearM.toFixed(2))} m`}
+              hint="Scale for relative depth, not a measured distance"
+              onLive={(v) => props.onChange({ nearM: v })}
+              onCommit={(v) => props.onCommitLens({ nearM: v })}
+            />
+          )}
           <div className="row" role="group" aria-label="Framing">
             {(['keep', 'match'] as const).map((f) => (
               <button
@@ -287,7 +330,11 @@ export function LensPanel(props: {
             ))}
           </div>
           {props.retainedNote && <p className="muted">{props.retainedNote}</p>}
-          <p className="muted">Tap the photo to focus. Focus distance is a relative simulation.</p>
+          <p className="muted">
+            {isPhysical
+              ? `Depth is relative, not measured metres. Tap the photo to focus. Virtual focus: ${virtualFocus}.`
+              : 'Tap the photo to focus. Focus distance is a relative simulation.'}
+          </p>
           <label className="switch">
             <input
               type="checkbox"

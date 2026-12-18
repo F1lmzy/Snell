@@ -461,6 +461,92 @@ test('Lens on reuses the depth map across recipe, stock, lens, aperture and fram
   expect(await countPosts(page, 'depth', 'INFER')).toBe(before.infers);
 });
 
+test('physical controls reuse one inference across focus, undo/redo, profile, scale, aperture and framing', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await setupDepthHarness(page);
+  await page.goto('/');
+  await openSample(page);
+
+  // Legacy profiles keep the existing controls only.
+  await page.getByRole('button', { name: 'Pocket 35' }).click();
+  await page.getByLabel('Lens blur').check();
+  await expect(page.getByLabel('Virtual nearest distance')).toHaveCount(0);
+  await expect(page.getByText(/^Format:/)).toHaveCount(0);
+  await page.getByLabel('Lens blur').uncheck();
+
+  await page.getByRole('button', { name: 'Rangefinder 35 Kit' }).click();
+  await expect(page.getByText(/Lens blur → Analyze depth/)).toBeVisible();
+  await page.getByLabel('Lens blur').check();
+  await expect(page.getByText(/Format: 36×24 mm · Actual focal length: 35 mm · f-number: f\/1\.4/)).toBeVisible();
+  await expect(page.getByText(/Depth is relative, not measured metres/)).toBeVisible();
+  const near = page.getByLabel('Virtual nearest distance');
+  await expect(near).toBeVisible();
+  await expect(near).toHaveAttribute('min', '0.7');
+
+  await analyzeSuccess(page);
+  const before = {
+    loads: await countPosts(page, 'depth', 'LOAD'),
+    infers: await countPosts(page, 'depth', 'INFER'),
+  };
+  expect(before).toEqual({ loads: 1, infers: 1 });
+
+  const canvas = page.locator('canvas.photo');
+  const box = (await canvas.boundingBox())!;
+  await canvas.click({ position: { x: box.width / 2, y: box.height / 2 } });
+  await expect(page.locator('p[role="status"]')).toContainText('Focus updated.');
+  await expect(page.getByText(/Virtual focus: 2\.4 m/)).toBeVisible();
+
+  await near.fill('2.4');
+  await near.blur();
+  await page.getByLabel('Lens profile').selectOption('prime-65-mf');
+  await expect(page.getByText(/Format: 43\.8 mm sensor width · Actual focal length: 65 mm · f-number: f\/2\.8/)).toBeVisible();
+  await expect(near).toHaveAttribute('min', '0.75');
+  const aperture = page.getByLabel('Aperture');
+  await aperture.fill('5.6');
+  await aperture.blur();
+  await page.getByRole('button', { name: 'Match framing' }).click();
+  await page.getByRole('button', { name: 'Undo' }).click();
+  await page.getByRole('button', { name: 'Redo' }).click();
+  await page.waitForTimeout(300);
+
+  await expect(page.getByText('Depth ready', { exact: true })).toBeVisible();
+  expect(await countPosts(page, 'depth', 'LOAD')).toBe(before.loads);
+  expect(await countPosts(page, 'depth', 'INFER')).toBe(before.infers);
+
+  // Disabling Lens and changing photos still discard the analyzed map.
+  await page.getByLabel('Lens blur').uncheck();
+  await expect(page.getByText('Depth ready', { exact: true })).toHaveCount(0);
+  await page.getByLabel('Lens blur').check();
+  await expect(page.getByRole('button', { name: 'Analyze depth' })).toBeVisible();
+  await analyzeSuccess(page);
+  await dropPhoto(page, 'second.jpg');
+  await expect(page.getByLabel('Lens blur')).not.toBeChecked();
+  await expect(page.getByText('Depth ready', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Analyze depth' })).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test('physical virtual focus shows infinity for zero inverse depth', async ({ page }) => {
+  await setupDepthHarness(page);
+  await page.goto('/');
+  await openSample(page);
+  await page.getByRole('button', { name: 'Medium Format 65 Kit' }).click();
+  await page.getByLabel('Lens blur').check();
+  await expect(page.getByText(/Format: 43\.8×32\.9 mm · Actual focal length: 65 mm · f-number: f\/2\.8/)).toBeVisible();
+  await expect(page.getByLabel('Virtual nearest distance')).toHaveAttribute('min', '0.75');
+  await setConfig(page, { inferHold: true });
+  await page.getByRole('button', { name: 'Analyze depth' }).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__harness.pendingInfers.length)).toBe(1);
+  await page.evaluate(() => (window as any).__harness.releaseInfers({ value: 0 }));
+  await expect(page.getByText('Depth ready', { exact: true })).toBeVisible();
+  const canvas = page.locator('canvas.photo');
+  const box = (await canvas.boundingBox())!;
+  await canvas.click({ position: { x: box.width / 2, y: box.height / 2 } });
+  await expect(page.locator('p[role="status"]')).toContainText('Focus updated.');
+  await expect(page.getByText(/Virtual focus: ∞/)).toBeVisible();
+});
+
 test('model/worker failure keeps the film edit, exports film-only, and retries cleanly', async ({ page }) => {
   test.setTimeout(180_000);
   const errors: string[] = [];

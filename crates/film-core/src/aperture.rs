@@ -106,7 +106,7 @@ fn render_legacy(img: &mut Img, radii: &[f32], protect: &[bool], lens: &LensPara
     let mut near = vec![[0.0; 4]; far.len()];
     let mut kernels = std::collections::HashMap::new();
     for (p, &r) in radii.iter().enumerate() {
-        if r.abs() < 1.0 || img.px[p * 4 + 3] == 0.0 {
+        if !r.is_finite() || r.abs() < 1.0 || img.px[p * 4 + 3] == 0.0 {
             continue;
         }
         let key = (r.abs() * 4.0).round() as usize;
@@ -130,6 +130,10 @@ fn render_legacy(img: &mut Img, radii: &[f32], protect: &[bool], lens: &LensPara
     }
 }
 
+fn blur_weight(r: f32) -> f32 {
+    crate::color::smoothstep(0.5, 1.5, r.abs())
+}
+
 fn render_physical(
     img: &mut Img,
     radii: &[f32],
@@ -139,18 +143,18 @@ fn render_physical(
 ) {
     let n = img.w * img.h;
     let source = img.clone();
-    let scale = if max_radius.is_finite() && max_radius > 1.0 {
+    let scale = if max_radius.is_finite() && max_radius > 0.0 {
         max_radius
     } else {
         8.0
     };
-    let split = 0.5 * scale;
-    let ramp = (0.1 * scale).max(0.5);
+    let split = (0.5 * scale).max(2.0);
+    let ramp = (0.1 * scale).clamp(0.5, (split - 1.0).max(0.5));
     let mut kernels = std::collections::HashMap::new();
     let mut diff = vec![[0.0; 4]; (img.w + 1) * img.h];
     let mut layer = vec![[0.0; 4]; n];
     let mut cover = vec![0.0f32; n];
-    let mut far_has = vec![false; n];
+    let mut mid_a = vec![0.0f32; n];
 
     // Far side, back to front: outer (farther) then inner.
     for outer in [true, false] {
@@ -160,16 +164,23 @@ fn render_physical(
             merge_band(&diff, img.w, img.h, &mut layer, &mut cover);
         }
     }
+    // Sharp layer over the far field, ramped continuously through focus.
     for p in 0..n {
-        far_has[p] = layer[p][3] > 1e-5;
-        if protect[p] || img.px[p * 4 + 3] == 0.0 || radii[p].abs() < 1.0 {
+        let r = radii[p];
+        if !r.is_finite() || img.px[p * 4 + 3] == 0.0 {
             continue;
         }
-        if layer[p][3] > 1e-5 {
-            let inv = 1.0 / layer[p][3];
-            for c in 0..3 {
-                img.px[p * 4 + c] = layer[p][c] * inv;
-            }
+        let sharp_w = if protect[p] { 1.0 } else { 1.0 - blur_weight(r) };
+        let far_cov = layer[p][3].clamp(0.0, 1.0);
+        let mid_alpha = sharp_w + far_cov * (1.0 - sharp_w);
+        mid_a[p] = mid_alpha;
+        if protect[p] || mid_alpha <= 1e-6 {
+            continue;
+        }
+        let inv = if layer[p][3] > 1e-6 { 1.0 / layer[p][3] } else { 0.0 };
+        for c in 0..3 {
+            let far = layer[p][c] * inv * far_cov * (1.0 - sharp_w);
+            img.px[p * 4 + c] = (source.px[p * 4 + c] * sharp_w + far) / mid_alpha;
         }
     }
 
@@ -184,18 +195,24 @@ fn render_physical(
         }
     }
     for p in 0..n {
-        if protect[p] || img.px[p * 4 + 3] == 0.0 || layer[p][3] <= 1e-5 {
+        let r = radii[p];
+        if !r.is_finite() || protect[p] || source.px[p * 4 + 3] == 0.0 {
             continue;
         }
-        let cov = if radii[p] <= -1.0 && !far_has[p] {
-            1.0
-        } else {
-            cover[p].clamp(0.0, 1.0)
-        };
+        let near_cov = cover[p].clamp(0.0, 1.0);
+        if near_cov <= 0.0 || layer[p][3] <= 1e-6 {
+            continue;
+        }
+        let mid_alpha = mid_a[p];
+        let out_a = near_cov + mid_alpha * (1.0 - near_cov);
+        if out_a <= 1e-6 {
+            continue;
+        }
         let inv = 1.0 / layer[p][3];
         for c in 0..3 {
-            let col = layer[p][c] * inv;
-            img.px[p * 4 + c] += (col - img.px[p * 4 + c]) * cov;
+            let near_premul = layer[p][c] * inv * near_cov;
+            let mid_premul = img.px[p * 4 + c] * mid_alpha * (1.0 - near_cov);
+            img.px[p * 4 + c] = (near_premul + mid_premul) / out_a;
         }
     }
 }
@@ -215,16 +232,20 @@ fn scatter_band(
     diff.fill([0.0; 4]);
     let mut active = false;
     for (p, &r) in radii.iter().enumerate() {
-        if source.px[p * 4 + 3] == 0.0 || r.abs() < 1.0 || (r > 0.0) != far {
+        if !r.is_finite() || source.px[p * 4 + 3] == 0.0 || (r > 0.0) != far {
+            continue;
+        }
+        let blur = blur_weight(r);
+        if blur <= 0.0 {
             continue;
         }
         let t = crate::color::smoothstep(split - ramp, split + ramp, r.abs());
-        let weight = if outer { t } else { 1.0 - t };
+        let weight = blur * if outer { t } else { 1.0 - t };
         if weight <= 0.0 {
             continue;
         }
         active = true;
-        let key = (r.abs() * 4.0).round() as usize;
+        let key = (r.abs().max(1.0) * 4.0).round() as usize;
         let k = kernels
             .entry(key)
             .or_insert_with(|| kernel(key as f32 * 0.25, lens));
@@ -242,11 +263,12 @@ fn merge_band(diff: &[Pixel], w: usize, h: usize, layer: &mut [Pixel], cover: &m
             let front = sum[3].clamp(0.0, 1.0);
             let keep = 1.0 - front;
             let prev = layer[p];
+            let prev_scale = if prev[3] > 1.0 { keep / prev[3] } else { keep };
             layer[p] = [
-                sum[0] + prev[0] * keep,
-                sum[1] + prev[1] * keep,
-                sum[2] + prev[2] * keep,
-                sum[3] + prev[3] * keep,
+                sum[0] + prev[0] * prev_scale,
+                sum[1] + prev[1] * prev_scale,
+                sum[2] + prev[2] * prev_scale,
+                sum[3] + prev[3] * prev_scale,
             ];
             cover[p] += sum[3];
         }
@@ -384,22 +406,40 @@ mod tests {
 
     #[test]
     fn physical_outer_near_band_composites_in_front_of_inner() {
-        let (w, h) = (24, 24);
-        let mut img = Img::new(w, h);
-        let mut radii = vec![-4.0; w * h];
+        let (w, h) = (32, 24);
+        let (mut dark_outer, mut dark_inner) = (Img::new(w, h), Img::new(w, h));
+        let (mut r_out, mut r_in) = (vec![-4.0; w * h], vec![-4.0; w * h]);
         for y in 0..h {
             for x in 0..w {
                 let p = y * w + x;
-                let rgb = if x < 8 { [1.0, 1.0, 1.0] } else { [0.0, 0.0, 0.0] };
-                img.px[p * 4..][..4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 1.0]);
-                if x < 8 {
-                    radii[p] = -20.0;
+                let rgb = if x < 12 { [0.0; 3] } else { [1.0; 3] };
+                for img in [&mut dark_outer, &mut dark_inner] {
+                    img.px[p * 4..][..4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 1.0]);
                 }
+                if x < 12 { r_out[p] = -15.0; } else { r_in[p] = -15.0; }
             }
         }
-        render_capped(&mut img, &radii, &vec![false; w * h], &physical_lens(), 24.0);
-        let p = (12 * w + 16) * 4;
-        assert!(img.px[p] > 1e-3, "outer near band did not cover inner: {}", img.px[p]);
+        let p = (12 * w + 10) * 4;
+        render_capped(&mut dark_outer, &r_out, &vec![false; w * h], &physical_lens(), 24.0);
+        render_capped(&mut dark_inner, &r_in, &vec![false; w * h], &physical_lens(), 24.0);
+        assert!(dark_outer.px[p] < 0.35, "dark outer near failed to occlude inner: {}", dark_outer.px[p]);
+        assert!(dark_inner.px[p] > dark_outer.px[p] + 0.15,
+            "outer-near order indistinguishable: {} vs {}", dark_inner.px[p], dark_outer.px[p]);
+    }
+
+    #[test]
+    fn physical_polygon_aperture_keeps_highlight_shape() {
+        let (w, h) = (15, 15);
+        let mut lens = physical_lens();
+        lens.roundness = 0.0;
+        let mut img = Img::new(w, h);
+        for px in img.px.chunks_exact_mut(4) { px[3] = 1.0; }
+        img.px[((7 * w) + 7) * 4] = 1.0;
+        render_capped(&mut img, &vec![3.0; w * h], &vec![false; w * h], &lens, 6.0);
+        let corner = ((9 * w) + 9) * 4;
+        let inner = ((8 * w) + 8) * 4;
+        assert!(img.px[corner].abs() < 1e-6, "hexagon corner {}", img.px[corner]);
+        assert!(img.px[inner] > 1e-4, "polygon highlight missing: {}", img.px[inner]);
     }
 
     #[test]

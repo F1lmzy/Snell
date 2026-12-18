@@ -1057,7 +1057,7 @@ mod tests {
         for y in 0..h {
             for x in 0..w {
                 let i = (y * w + x) * 4;
-                let v = if x < 60 { 255 } else { 0 };
+                let v = if x < 60 { 200 } else { 0 };
                 input[i..i + 3].copy_from_slice(&[v, v, v]);
                 input[i + 3] = 255;
                 depth_data[y * w + x] = if x < 60 { 0.10 } else { 0.35 };
@@ -1069,9 +1069,9 @@ mod tests {
         let full = Rect { x: 0, y: 0, w, h };
         let mut prev: Option<Vec<u8>> = None;
         let mut worst = 0u8;
-        for step in 0..=10 {
+        for step in 0..=83 {
             let mut lens = base.clone();
-            lens.focus = 0.55 + 0.005 * step as f32;
+            lens.focus = 0.40 + 0.003 * step as f32;
             let p = EngineParams { stock: Some(color_stock()), lens: Some(lens), ..neutral_params() }.sanitized();
             let out = render_tile(&ctx, &p, w, h, &full, &input, &full);
             if let Some(prev) = prev {

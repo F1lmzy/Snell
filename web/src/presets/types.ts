@@ -85,6 +85,8 @@ export interface LensProfile {
   /** Roundness when fully stopped down (1 = always circular). */
   stoppedDownRoundness: number;
   minFocusM: number;
+  /** Optical model for defocus math; absent means legacy profile. */
+  optics?: 'thinLens';
   /** 0..100. Replace the camera's vignette/softness while Lens mode is on. */
   defaults: { vignette: number; softness: number };
   /** 0..100. Override `defaults` when the aperture is stopped down. */

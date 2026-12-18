@@ -127,3 +127,39 @@ test('provenance attribution and reference entries are validated', () => {
     hasError(c, pattern);
   }
 });
+
+test('lens optics discriminator accepts only thinLens or an absent field', () => {
+  const legacy = fresh();
+  delete legacy.lenses.find((x) => x.id === 'prime-35-rf').optics;
+  assert.deepEqual(validateKitCatalog(legacy), []);
+  for (const optics of ['legacy', '', null, 'thin lens']) {
+    const c = fresh();
+    c.lenses.find((x) => x.id === 'prime-35-rf').optics = optics;
+    hasError(c, /bad optics discriminator/);
+  }
+});
+
+test('minimum focus must be positive finite and beyond the focal length', () => {
+  for (const minFocusM of [0, -0.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const c = fresh();
+    c.lenses.find((x) => x.id === 'prime-65-mf').minFocusM = minFocusM;
+    hasError(c, /minFocusM must be positive finite/);
+  }
+  for (const minFocusM of [0.065, 0.05]) {
+    const c = fresh();
+    c.lenses.find((x) => x.id === 'prime-65-mf').minFocusM = minFocusM;
+    hasError(c, /minFocusM .* is impossible for 65mm focal length/);
+  }
+});
+
+test('new kits enforce matched gates and revision-pinned references', () => {
+  const mismatch = fresh();
+  mismatch.recipes.find((x) => x.id === 'medium-format-65-kit').lens = { id: 'prime-35-rf', revision: 1 };
+  hasError(mismatch, /camera gate width 43\.8mm does not match lens prime-35-rf sensorWidthMm 36mm/);
+  const staleLens = fresh();
+  staleLens.recipes.find((x) => x.id === 'rangefinder-35-kit').lens.revision = 2;
+  hasError(staleLens, /dangling lens ref prime-35-rf@2/);
+  const staleCamera = fresh();
+  staleCamera.recipes.find((x) => x.id === 'medium-format-65-kit').camera.revision = 2;
+  hasError(staleCamera, /dangling camera ref medium-format-65@2/);
+});

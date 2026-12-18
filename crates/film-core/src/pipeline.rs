@@ -41,6 +41,17 @@ fn blur_support(sigma: f32) -> f32 {
     6.0 * sigma.round().max(0.0)
 }
 
+/// Finite non-negative pixel cap for the lens bokeh radius.
+fn max_radius_px(lens: &crate::params::LensParams, full_w: usize, full_h: usize) -> f32 {
+    let frac = lens.max_radius_frac;
+    let r = frac.max(0.0) * full_w.min(full_h) as f32;
+    if frac.is_finite() && r.is_finite() {
+        r
+    } else {
+        0.0
+    }
+}
+
 /// Input margin (px) required around an output tile for these params at this
 /// render size: sum of the exact supports on the dependent filter chain
 /// (softness, bloom, halation) plus the capped bokeh radius and 2 px slack.
@@ -61,7 +72,10 @@ pub fn margin(params: &EngineParams, full_w: usize, full_h: usize) -> usize {
         }
     }
     if let Some(lens) = params.lens.as_ref() {
-        m += (lens.max_radius_frac * short).ceil();
+        let cap = max_radius_px(lens, full_w, full_h);
+        if cap > 0.0 {
+            m += cap.ceil();
+        }
     }
     m.ceil() as usize + 2
 }
@@ -419,7 +433,7 @@ fn lens_pixel_sample(
     };
     let fw = full_w as f32;
     let fh = full_h as f32;
-    let max_r = lens.max_radius_frac * full_w.min(full_h) as f32;
+    let max_r = max_radius_px(lens, full_w, full_h);
     let rect = lens.depth_rect;
     let u = rect[0] + (fx / fw) * (rect[2] - rect[0]);
     let v = rect[1] + (fy / fh) * (rect[3] - rect[1]);
@@ -476,9 +490,8 @@ fn apply_bokeh(
     full_w: usize,
     full_h: usize,
 ) {
-    let max_r = lens.max_radius_frac * full_w.min(full_h) as f32;
-    let physical = lens.thin_lens.is_some();
-    if ctx.depth.is_none() || max_r <= 0.5 || (!physical && lens.radius_scale <= 0.0) {
+    let max_r = max_radius_px(lens, full_w, full_h);
+    if ctx.depth.is_none() || max_r <= 0.5 {
         return;
     }
     let n = inp.w * inp.h;
@@ -500,6 +513,7 @@ fn apply_bokeh(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::params::{LensParams, ThinLensParams};
 
     fn neutral_params() -> EngineParams {
         EngineParams {
@@ -530,6 +544,35 @@ mod tests {
             halation_tint: [1.0, 0.24, 0.07],
             halation_gain: 0.22,
         }
+    }
+
+    fn lens_params(
+        radius_scale: f32,
+        max_radius_frac: f32,
+        thin_lens: Option<ThinLensParams>,
+    ) -> LensParams {
+        LensParams {
+            focus: 0.5,
+            focus_range: 0.0,
+            radius_scale,
+            max_radius_frac,
+            blades: 0,
+            blade_rotation: 0.0,
+            roundness: 1.0,
+            depth_rect: [0.0, 0.0, 1.0, 1.0],
+            overlay: 0.0,
+            thin_lens,
+        }
+    }
+
+    fn point_input(w: usize, h: usize) -> Vec<u8> {
+        let mut v = vec![0u8; w * h * 4];
+        for px in v.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let i = ((h / 2) * w + w / 2) * 4;
+        v[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+        v
     }
 
     fn gradient(w: usize, h: usize) -> Vec<u8> {
@@ -818,99 +861,47 @@ mod tests {
     }
     #[test]
     fn physical_tiling_and_native_detail_match_full_frame() {
-        use crate::params::{LensParams, ThinLensParams};
-        let lens = LensParams {
-            focus: 0.55,
-            focus_range: 0.1,
-            radius_scale: 0.0, // physical path must not use the legacy guard
-            max_radius_frac: 0.015,
-            blades: 6,
-            blade_rotation: 0.2,
-            roundness: 0.9,
-            depth_rect: [0.08, 0.06, 0.82, 0.92],
-            overlay: 0.0,
-            thin_lens: Some(ThinLensParams {
-                focal_mm: 50.0,
-                f_number: 2.0,
-                gate_width_mm: 36.0,
-                near_m: 1.5,
-            }),
-        };
-        let p = EngineParams {
-            exposure_ev: 0.15,
-            vignette: 0.4,
-            softness: 1.0,
-            bloom: 0.5,
-            halation: 0.9,
-            stock: Some(color_stock()),
-            lens: Some(lens),
-            ..neutral_params()
-        }
-        .sanitized();
+        let mut lens = lens_params(0.0, 0.015, Some(ThinLensParams { focal_mm: 50.0, f_number: 2.0, gate_width_mm: 36.0, near_m: 1.5 }));
+        lens.focus = 0.55; lens.focus_range = 0.1; lens.blades = 6;
+        lens.blade_rotation = 0.2; lens.roundness = 0.9; lens.depth_rect = [0.08, 0.06, 0.82, 0.92];
+        let p = EngineParams { exposure_ev: 0.15, vignette: 0.4, softness: 1.0, bloom: 0.5, halation: 0.9, stock: Some(color_stock()), lens: Some(lens), ..neutral_params() }.sanitized();
         let (w, h) = (1024, 768);
         let mut input = vec![0u8; w * h * 4];
         for y in 0..h {
             for x in 0..w {
                 let i = (y * w + x) * 4;
-                if x < 32 || y < 32 || x >= w - 20 || y >= h - 20 {
-                    // Transparent edges carry nonzero RGB to prove no leaks.
-                    input[i..i + 3].copy_from_slice(&[255, 60, 30]);
-                } else {
-                    input[i + 3] = 255;
-                    let rgb = if (470..550).contains(&x) && (160..600).contains(&y) {
-                        [255, 252, 240]
-                    } else {
-                        [(20 + x * 170 / w) as u8, (30 + y * 140 / h) as u8, 80]
-                    };
-                    input[i..i + 3].copy_from_slice(&rgb);
-                }
+                let edge = x < 32 || y < 32 || x >= w - 20 || y >= h - 20;
+                if edge { input[i..i + 3].copy_from_slice(&[255, 60, 30]); continue; }
+                input[i + 3] = 255;
+                let rgb = if (470..550).contains(&x) && (160..600).contains(&y) { [255, 252, 240] }
+                    else { [(20 + x * 170 / w) as u8, (30 + y * 140 / h) as u8, 80] };
+                input[i..i + 3].copy_from_slice(&rgb);
             }
         }
         let (mw, mh) = (128, 96);
-        let mut depth_data = vec![0.0f32; mw * mh];
-        let mut mask_data = vec![0u8; mw * mh];
+        let (mut depth_data, mut mask_data) = (vec![0.0f32; mw * mh], vec![0u8; mw * mh]);
         for y in 0..mh {
             for x in 0..mw {
-                let v = y as f32 / mh as f32;
-                depth_data[y * mw + x] = if x >= mw / 2 { 0.95 } else { 0.15 + 0.25 * v };
-                if (64..72).contains(&x) && (60..68).contains(&y) {
-                    depth_data[y * mw + x] = f32::NAN;
-                }
-                if (20..28).contains(&x) {
-                    mask_data[y * mw + x] = 1;
-                } else if (90..98).contains(&x) {
-                    mask_data[y * mw + x] = 2;
-                }
+                let k = y * mw + x;
+                depth_data[k] = if x >= mw / 2 { 0.95 } else { 0.15 + 0.25 * y as f32 / mh as f32 };
+                if (64..72).contains(&x) && (60..68).contains(&y) { depth_data[k] = f32::NAN; }
+                if (20..28).contains(&x) { mask_data[k] = 1; }
+                else if (90..98).contains(&x) { mask_data[k] = 2; }
             }
         }
         let depth = DepthMap::new(mw, mh, depth_data).unwrap();
         let mask = MaskMap::new(mw, mh, mask_data).unwrap();
-        let ctx = Context {
-            luts: &HashMap::new(),
-            depth: Some(&depth),
-            mask: Some(&mask),
-        };
+        let ctx = Context { luts: &HashMap::new(), depth: Some(&depth), mask: Some(&mask) };
         let m = margin(&p, w, h);
         let region = |ox: usize, oy: usize, ow: usize, oh: usize, mg: usize| {
-            let ix = ox.saturating_sub(mg);
-            let iy = oy.saturating_sub(mg);
-            let iw = (ox + ow + mg).min(w) - ix;
-            let ih = (oy + oh + mg).min(h) - iy;
-            let mut tile_in = vec![0u8; iw * ih * 4];
+            let (ix, iy) = (ox.saturating_sub(mg), oy.saturating_sub(mg));
+            let (iw, ih) = ((ox + ow + mg).min(w) - ix, (oy + oh + mg).min(h) - iy);
+            let mut tin = vec![0u8; iw * ih * 4];
             for ty in 0..ih {
                 let s = ((iy + ty) * w + ix) * 4;
-                let d = ty * iw * 4;
-                tile_in[d..d + iw * 4].copy_from_slice(&input[s..s + iw * 4]);
+                tin[ty * iw * 4..][..iw * 4].copy_from_slice(&input[s..s + iw * 4]);
             }
-            render_tile(
-                &ctx,
-                &p,
-                w,
-                h,
-                &Rect { x: ix, y: iy, w: iw, h: ih },
-                &tile_in,
-                &Rect { x: ox, y: oy, w: ow, h: oh },
-            )
+            render_tile(&ctx, &p, w, h, &Rect { x: ix, y: iy, w: iw, h: ih }, &tin, &Rect { x: ox, y: oy, w: ow, h: oh })
         };
         let whole = region(0, 0, w, h, 0);
         let mut tiled = vec![0u8; w * h * 4];
@@ -919,9 +910,7 @@ mod tests {
                 let (ow, oh) = (512.min(w - x), 512.min(h - y));
                 let o = region(x, y, ow, oh, m);
                 for ty in 0..oh {
-                    let s = ty * ow * 4;
-                    let d = ((y + ty) * w + x) * 4;
-                    tiled[d..d + ow * 4].copy_from_slice(&o[s..s + ow * 4]);
+                    tiled[((y + ty) * w + x) * 4..][..ow * 4].copy_from_slice(&o[ty * ow * 4..][..ow * 4]);
                 }
             }
         }
@@ -931,97 +920,122 @@ mod tests {
         let detail = region(cx, cy, cw, ch, m);
         let mut worst_detail = 0u8;
         for y in 0..ch {
-            let a = &whole[((cy + y) * w + cx) * 4..][..cw * 4];
-            let b = &detail[y * cw * 4..][..cw * 4];
-            for (x, y) in a.iter().zip(b) {
-                worst_detail = worst_detail.max(x.abs_diff(*y));
-            }
+            let (a, b) = (&whole[((cy + y) * w + cx) * 4..][..cw * 4], &detail[y * cw * 4..][..cw * 4]);
+            for (p, q) in a.iter().zip(b) { worst_detail = worst_detail.max(p.abs_diff(*q)); }
         }
         assert!(worst_detail <= 1, "detail vs full worst {worst_detail}");
     }
 
     #[test]
-    fn physical_overlay_and_transparent_edges_respect_masks() {
-        use crate::params::{LensParams, ThinLensParams};
-        let lens = LensParams {
-            focus: 0.5,
-            focus_range: 0.2,
-            radius_scale: 0.0,
-            max_radius_frac: 0.04,
-            blades: 0,
-            blade_rotation: 0.0,
-            roundness: 1.0,
-            depth_rect: [0.0, 0.0, 1.0, 1.0],
-            overlay: 1.0,
-            thin_lens: Some(ThinLensParams {
-                focal_mm: 200.0,
-                f_number: 2.8,
-                gate_width_mm: 36.0,
-                near_m: 1.5,
-            }),
-        };
-        let depth = DepthMap::new(2, 1, vec![1.0, 0.5]).unwrap();
-        let mask = MaskMap::new(2, 1, vec![0, 1]).unwrap(); // right protected
+    fn physical_overlay_respects_masks_focus_band_and_invalid_depth() {
+        let mut lens = lens_params(0.0, 0.04, Some(ThinLensParams { focal_mm: 200.0, f_number: 2.8, gate_width_mm: 36.0, near_m: 1.5 }));
+        lens.focus_range = 0.5; lens.overlay = 1.0;
+        let depth = DepthMap::new(3, 1, vec![1.0, 0.5, 0.0]).unwrap();
         let luts = HashMap::new();
-        let ctx = Context {
-            luts: &luts,
-            depth: Some(&depth),
-            mask: Some(&mask),
-        };
         let base = [0.2, 0.2, 0.2];
-        let near = overlay_color(base, &lens, &ctx, 25.0, 50.0, 100, 100);
-        assert!(near[0] > near[1], "near should tint red: {near:?}");
-        let prot = overlay_color(base, &lens, &ctx, 75.0, 50.0, 100, 100);
-        assert!(prot[1] > prot[0], "protected should tint green: {prot:?}");
-        let force = MaskMap::new(2, 1, vec![2, 0]).unwrap();
-        let ctx_force = Context {
-            luts: &luts,
-            depth: Some(&depth),
-            mask: Some(&force),
-        };
-        let forced = overlay_color(base, &lens, &ctx_force, 25.0, 50.0, 100, 100);
-        assert!(forced[2] > forced[0], "forced blur should tint blue: {forced:?}");
-        let nan_depth = DepthMap::new(1, 1, vec![f32::NAN]).unwrap();
-        let ctx_nan = Context {
-            luts: &luts,
-            depth: Some(&nan_depth),
-            mask: None,
-        };
-        assert_eq!(overlay_color(base, &lens, &ctx_nan, 50.0, 50.0, 100, 100), base);
+        let ctx = Context { luts: &luts, depth: Some(&depth), mask: None };
+        let at = |ctx: &Context, x: f32| overlay_color(base, &lens, ctx, x, 50.0, 150, 100);
+        let (near, mid, far) = (at(&ctx, 25.0), at(&ctx, 75.0), at(&ctx, 125.0));
+        assert!(near[0] > near[1] && near[0] > near[2], "near {near:?}");
+        assert!(mid[1] > mid[0] && mid[1] > mid[2], "focus {mid:?}");
+        assert!(far[2] > far[0] && far[2] > far[1], "far {far:?}");
+        let mask = MaskMap::new(3, 1, vec![1, 2, 0]).unwrap();
+        let masked = Context { luts: &luts, depth: Some(&depth), mask: Some(&mask) };
+        let prot = at(&masked, 25.0);
+        let forced = at(&masked, 75.0);
+        assert!(prot[1] > prot[0] && prot[1] > prot[2], "protect {prot:?}");
+        assert!(forced[2] > forced[0], "force overlay {forced:?}");
+        let flat = DepthMap::new(1, 1, vec![1.0]).unwrap();
+        let c1 = Context { luts: &luts, depth: Some(&flat), mask: None };
+        let mut legacy = lens.clone();
+        legacy.thin_lens = None; legacy.radius_scale = 0.06;
+        let lp = overlay_color(base, &legacy, &c1, 50.0, 50.0, 100, 100);
+        let pp = overlay_color(base, &lens, &c1, 50.0, 50.0, 100, 100);
+        assert!(lp[1] > lp[0], "legacy focus band must stay green {lp:?}");
+        assert!(pp[0] > pp[1], "physical must bypass focus_range {pp:?}");
+        let nan = DepthMap::new(1, 1, vec![f32::NAN]).unwrap();
+        let cn = Context { luts: &luts, depth: Some(&nan), mask: None };
+        assert_eq!(overlay_color(base, &lens, &cn, 50.0, 50.0, 100, 100), base);
+        // Legacy radius_scale <= 0 must still honor a force mask in overlay and scatter.
+        let fmask = MaskMap::new(1, 1, vec![2]).unwrap();
+        let cf = Context { luts: &luts, depth: Some(&flat), mask: Some(&fmask) };
+        let mut legacy_force = lens_params(0.0, 0.05, None);
+        legacy_force.overlay = 1.0;
+        let fo = overlay_color(base, &legacy_force, &cf, 50.0, 50.0, 100, 100);
+        assert!(fo[2] > fo[0], "legacy forced overlay {fo:?}");
+        let (w, h) = (64, 64);
+        let input = point_input(w, h);
+        let full = Rect { x: 0, y: 0, w, h };
+        let scatter_lens = LensParams { overlay: 0.0, ..legacy_force.clone() };
+        let p = EngineParams { stock: Some(color_stock()), lens: Some(scatter_lens), ..neutral_params() }.sanitized();
+        let out = render_tile(&cf, &p, w, h, &full, &input, &full);
+        let nb = ((h / 2) * w + w / 2 + 2) * 4;
+        assert!(out[nb] > 1, "legacy force mask must scatter, got {}", out[nb]);
+        let c0 = Context { luts: &luts, depth: Some(&flat), mask: None };
+        let plain = render_tile(&c0, &p, w, h, &full, &input, &full);
+        assert_eq!(plain[nb], 0, "without force mask radius_scale=0 must stay sharp");
+    }
 
-        // Halation/bloom from transparent pixels with nonzero RGB must not leak.
+    #[test]
+    fn physical_bokeh_executes_before_halation_and_legacy_stays_after() {
+        let (w, h) = (64, 64);
+        let input = point_input(w, h);
+        let depth = DepthMap::new(1, 1, vec![0.0]).unwrap();
+        let ctx = Context { luts: &HashMap::new(), depth: Some(&depth), mask: None };
+        let full = Rect { x: 0, y: 0, w, h };
+        let mut plens = lens_params(0.0, 0.05, Some(ThinLensParams { focal_mm: 200.0, f_number: 1.4, gate_width_mm: 36.0, near_m: 2.0 }));
+        plens.focus_range = 0.5;
+        let phys = |halation: f32| EngineParams { halation, stock: Some(color_stock()), lens: Some(plens.clone()), ..neutral_params() }.sanitized();
+        let p_off = render_tile(&ctx, &phys(0.0), w, h, &full, &input, &full);
+        let p_on = render_tile(&ctx, &phys(1.0), w, h, &full, &input, &full);
+        assert_eq!(p_on, p_off, "physical bokeh must precede halation");
+        let plain = EngineParams { stock: Some(color_stock()), ..neutral_params() }.sanitized();
+        let no_lens = render_tile(&ctx, &plain, w, h, &full, &input, &full);
+        let nb = ((h / 2) * w + w / 2 + 2) * 4;
+        assert!(p_off[nb] > no_lens[nb] + 1, "physical bokeh did not execute: {} vs {}", p_off[nb], no_lens[nb]);
+        let legacy = lens_params(0.1, 0.05, None);
+        let leg = |halation: f32| EngineParams { halation, stock: Some(color_stock()), lens: Some(legacy.clone()), ..neutral_params() }.sanitized();
+        let l_off = render_tile(&ctx, &leg(0.0), w, h, &full, &input, &full);
+        let l_on = render_tile(&ctx, &leg(1.0), w, h, &full, &input, &full);
+        let worst = l_off.iter().zip(&l_on).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst > 2, "legacy halation must precede bokeh (diff {worst})");
+    }
+
+    #[test]
+    fn transparent_pixels_do_not_leak_through_filters() {
+        let (w, h) = (48, 48);
         let make = |clear: u8| {
-            let mut v = vec![0u8; 48 * 48 * 4];
-            for px in v.chunks_exact_mut(4) {
-                px[0] = clear;
-                px[1] = clear / 2;
-                px[2] = clear / 3;
-            }
-            for y in 16..32 {
-                for x in 16..32 {
-                    let i = (y * 48 + x) * 4;
-                    v[i..i + 4].copy_from_slice(&[240, 240, 240, 255]);
-                }
+            let mut v = vec![0u8; w * h * 4];
+            for (i, px) in v.chunks_exact_mut(4).enumerate() {
+                let (x, y) = (i % w, i / w);
+                if (16..32).contains(&x) && (16..32).contains(&y) { px.copy_from_slice(&[240, 240, 240, 255]); }
+                else { px[..3].copy_from_slice(&[clear, clear / 2, clear / 3]); }
             }
             v
         };
-        let p = EngineParams {
-            bloom: 1.0,
-            halation: 1.0,
-            stock: Some(color_stock()),
-            lens: Some(lens),
-            ..neutral_params()
-        }
-        .sanitized();
-        let ctx = Context {
-            luts: &luts,
-            depth: Some(&DepthMap::new(1, 1, vec![0.9]).unwrap()),
-            mask: None,
-        };
-        let (w, h) = (48, 48);
+        let lens = lens_params(0.0, 0.04, Some(ThinLensParams { focal_mm: 200.0, f_number: 2.8, gate_width_mm: 36.0, near_m: 1.5 }));
+        let p = EngineParams { bloom: 1.0, halation: 1.0, stock: Some(color_stock()), lens: Some(lens), ..neutral_params() }.sanitized();
+        let depth = DepthMap::new(1, 1, vec![0.9]).unwrap();
+        let ctx = Context { luts: &HashMap::new(), depth: Some(&depth), mask: None };
         let full = Rect { x: 0, y: 0, w, h };
         let a = render_tile(&ctx, &p, w, h, &full, &make(0), &full);
         let b = render_tile(&ctx, &p, w, h, &full, &make(255), &full);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn margin_ignores_invalid_lens_radius_cap() {
+        let base = EngineParams { softness: 1.0, ..neutral_params() }.sanitized();
+        let m = |frac: f32| {
+            let mut p = base.clone();
+            p.lens = Some(lens_params(0.06, frac, None));
+            margin(&p, 1600, 1200)
+        };
+        let clean = m(0.0);
+        assert!(clean > 0);
+        assert_eq!(m(-1.0), clean);
+        assert_eq!(m(f32::NAN), clean);
+        assert_eq!(m(f32::INFINITY), clean);
+        assert!(m(0.05) > clean);
     }
 }

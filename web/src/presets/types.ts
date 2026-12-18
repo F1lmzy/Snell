@@ -111,6 +111,8 @@ export interface LensSettings {
   aperture: number;
   /** Normalized focus depth 0 (far)..1 (near); null until depth is available / tapped. */
   focus: number | null;
+  /** Optional virtual near-plane distance in metres; bounded below by the lens minimum focus. */
+  nearM?: number;
   framing: 'keep' | 'match';
   overlay: boolean;
 }

@@ -1017,29 +1017,30 @@ mod tests {
     #[test]
     fn physical_three_plane_scene_keeps_bg_off_subject_and_allows_fg_spill() {
         let (w, h) = (120, 80);
-        let mut lens = lens_params(0.0, 0.05, Some(ThinLensParams { focal_mm: 50.0, f_number: 1.0, gate_width_mm: 36.0, near_m: 0.5 }));
-        lens.focus = 0.5; lens.focus_range = 0.0;
-        let (mut input, mut depth_data) = (vec![0u8; w * h * 4], vec![0.0f32; w * h]);
-        for (i, px) in input.chunks_exact_mut(4).enumerate() {
-            let (rgb, d) = if i / w < 24 { ([255u8, 255, 255], 0.0) } else if i / w < 56 { ([20u8, 20, 60], 0.5) } else { ([255u8, 0, 0], 1.0) };
-            px[..3].copy_from_slice(&rgb);
-            px[3] = 255;
-            depth_data[i] = d;
-        }
-        let depth = DepthMap::new(w, h, depth_data).unwrap();
-        let luts = HashMap::new();
-        let ctx = Context { luts: &luts, depth: Some(&depth), mask: None };
-        let p = EngineParams { stock: Some(color_stock()), lens: Some(lens), ..neutral_params() }.sanitized();
+        let lens = lens_params(0.0, 0.05, Some(ThinLensParams { focal_mm: 50.0, f_number: 1.0, gate_width_mm: 36.0, near_m: 0.5 }));
         let full = Rect { x: 0, y: 0, w, h };
-        let out = render_tile(&ctx, &p, w, h, &full, &input, &full);
-        let at = |x: usize, y: usize, ch: usize| out[((y * w + x) * 4) + ch] as i32;
-        for ch in 0..3 {
-            let want = input[((26 * w + 60) * 4) + ch] as i32;
-            assert!((at(60, 26, ch) - want).abs() <= 2, "background light reached sharp subject ch{ch}: {} vs {want}", at(60, 26, ch));
+        // Background in far-outer then far-inner, sharp dark subject, near foreground.
+        for bg_depth in [0.0f32, 0.28] {
+            let (mut input, mut depth_data) = (vec![0u8; w * h * 4], vec![0.0f32; w * h]);
+            for (i, px) in input.chunks_exact_mut(4).enumerate() {
+                let (rgb, d) = if i / w < 24 { ([255u8, 255, 255], bg_depth) } else if i / w < 56 { ([20u8, 20, 60], 0.5) } else { ([255u8, 0, 0], 1.0) };
+                px[..3].copy_from_slice(&rgb);
+                px[3] = 255; depth_data[i] = d;
+            }
+            let depth = DepthMap::new(w, h, depth_data).unwrap(); let luts = HashMap::new();
+            let ctx = Context { luts: &luts, depth: Some(&depth), mask: None };
+            let p = EngineParams { stock: Some(color_stock()), lens: Some(lens.clone()), ..neutral_params() }.sanitized();
+            let out = render_tile(&ctx, &p, w, h, &full, &input, &full);
+            let at = |x: usize, y: usize, ch: usize| out[((y * w + x) * 4) + ch] as i32;
+            for ch in 0..3 {
+                let want = input[((25 * w + 60) * 4) + ch] as i32;
+                assert!((at(60, 25, ch) - want).abs() <= 2, "bg depth {bg_depth} leaked into sharp subject ch{ch}: {} vs {want}", at(60, 25, ch));
+            }
+            let base = input[(54 * w + 60) * 4] as i32;
+            assert!(at(60, 54, 0) > base + 30, "foreground blur did not cover subject edge: {} vs {base}", at(60, 54, 0));
         }
-        let base = input[(54 * w + 60) * 4] as i32;
-        assert!(at(60, 54, 0) > base + 30, "blurred foreground did not cover subject edge: {} vs {base}", at(60, 54, 0));
     }
+
     #[test]
     fn physical_band_transition_has_no_hard_seam() {
         let (w, h) = (120, 80);
@@ -1066,6 +1067,32 @@ mod tests {
             prev = Some(out);
         }
         assert!(worst <= 25, "hard seam while focus crosses blur band: step diff {worst}");
+    }
+
+    #[test]
+    fn physical_focus_crossing_r0_between_inner_bands_is_continuous() {
+        let (w, h) = (120, 80);
+        let mut base = lens_params(0.0, 0.05, Some(ThinLensParams { focal_mm: 50.0, f_number: 1.0, gate_width_mm: 36.0, near_m: 0.5 }));
+        base.focus_range = 0.0;
+        let (mut input, mut depth_data) = (vec![0u8; w * h * 4], vec![0.0f32; w * h]);
+        for (i, px) in input.chunks_exact_mut(4).enumerate() {
+            let (rgb, d) = if i / w < 24 { ([255u8, 255, 255], 0.28) } else if i / w < 56 { ([20u8, 20, 60], 0.5) } else { ([255u8, 0, 0], 0.68) };
+            px[..3].copy_from_slice(&rgb);
+            px[3] = 255; depth_data[i] = d;
+        }
+        let depth = DepthMap::new(w, h, depth_data).unwrap(); let luts = HashMap::new();
+        let ctx = Context { luts: &luts, depth: Some(&depth), mask: None };
+        let full = Rect { x: 0, y: 0, w, h };
+        let (mut prev, mut worst): (Option<Vec<u8>>, u8) = (None, 0);
+        for step in 0..=16 {
+            let mut lens = base.clone();
+            lens.focus = 0.496 + 0.0005 * step as f32;
+            let p = EngineParams { stock: Some(color_stock()), lens: Some(lens), ..neutral_params() }.sanitized();
+            let out = render_tile(&ctx, &p, w, h, &full, &input, &full);
+            if let Some(prev) = prev { worst = worst.max(prev.iter().zip(&out).map(|(a, b)| a.abs_diff(*b)).max().unwrap()); }
+            prev = Some(out);
+        }
+        assert!(worst <= 2, "seam while focus crosses r=0 next to inner bands: step diff {worst}");
     }
 
     #[test]

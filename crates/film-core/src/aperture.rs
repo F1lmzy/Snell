@@ -80,25 +80,17 @@ fn accumulate(sum: &mut Pixel, delta: Pixel) {
 // Positive radii are behind focus. Only foreground blur can spill onto
 // the focal plane; protected pixels and source alpha always survive.
 pub fn render(img: &mut Img, radii: &[f32], protect: &[bool], lens: &LensParams) {
-    // Direct callers get the fixed-pixel split fallback; the tile renderer
-    // passes its frame-global radius cap via `render_capped`.
     render_capped(img, radii, protect, lens, 0.0);
 }
 
 /// Physical snapshots split each side of focus into an inner and outer blur
 /// band. `max_radius` is the frame-global cap so the split is tile-invariant.
-pub fn render_capped(
-    img: &mut Img,
-    radii: &[f32],
-    protect: &[bool],
-    lens: &LensParams,
-    max_radius: f32,
-) {
+pub fn render_capped(img: &mut Img, radii: &[f32], protect: &[bool], lens: &LensParams, max_radius: f32) {
     if lens.thin_lens.is_none() {
         render_legacy(img, radii, protect, lens);
-        return;
+    } else {
+        render_physical(img, radii, protect, lens, max_radius);
     }
-    render_physical(img, radii, protect, lens, max_radius);
 }
 
 fn render_legacy(img: &mut Img, radii: &[f32], protect: &[bool], lens: &LensParams) {
@@ -134,20 +126,17 @@ fn blur_weight(r: f32) -> f32 {
     crate::color::smoothstep(0.5, 1.5, r.abs())
 }
 
-fn render_physical(
-    img: &mut Img,
-    radii: &[f32],
-    protect: &[bool],
-    lens: &LensParams,
-    max_radius: f32,
-) {
+fn sharp_alpha(source: &Img, radii: &[f32], protect: &[bool], p: usize) -> f32 {
+    if protect[p] || !radii[p].is_finite() {
+        return 0.0;
+    }
+    source.px[p * 4 + 3] * (1.0 - blur_weight(radii[p]))
+}
+
+fn render_physical(img: &mut Img, radii: &[f32], protect: &[bool], lens: &LensParams, max_radius: f32) {
     let n = img.w * img.h;
     let source = img.clone();
-    let scale = if max_radius.is_finite() && max_radius > 0.0 {
-        max_radius
-    } else {
-        8.0
-    };
+    let scale = if max_radius.is_finite() && max_radius > 0.0 { max_radius } else { 8.0 };
     let split = (0.5 * scale).max(2.0);
     let ramp = (0.1 * scale).clamp(0.5, (split - 1.0).max(0.5));
     let mut kernels = std::collections::HashMap::new();
@@ -155,91 +144,57 @@ fn render_physical(
     let mut layer = vec![[0.0; 4]; n];
     let mut cover = vec![0.0f32; n];
     let mut far_cov = vec![0.0f32; n];
-
-    // Far side, back to front: outer then inner (carrying the sharp far layer).
+    // Far side, back to front: outer then inner, occluded by sharp and each other.
     for outer in [true, false] {
-        if scatter_band(
-            &source, radii, protect, true, outer, split, ramp, lens, &mut kernels, &mut diff,
-        ) {
-            merge_band(&diff, img.w, img.h, &mut layer, &mut cover);
+        if scatter_band(&source, radii, protect, true, outer, split, ramp, lens, &mut kernels, &mut diff) {
+            merge_band(&diff, &source, radii, protect, !outer, &mut layer, &mut cover);
         }
     }
     for p in 0..n {
-        if protect[p] || !radii[p].is_finite() || source.px[p * 4 + 3] == 0.0 {
+        if protect[p] || !radii[p].is_finite() || source.px[p * 4 + 3] == 0.0 || layer[p][3] <= 1e-6 {
             continue;
         }
         far_cov[p] = cover[p].clamp(0.0, 1.0);
-        let a = layer[p][3];
-        let inv = if a > 1e-6 { 1.0 / a } else { 0.0 };
-        for c in 0..3 {
-            img.px[p * 4 + c] = layer[p][c] * inv;
-        }
+        for c in 0..3 { img.px[p * 4 + c] = layer[p][c] / layer[p][3]; }
     }
-
     layer.fill([0.0; 4]);
     cover.fill(0.0);
-    // Near side, back to front: inner (carrying the sharp near layer) then outer.
+    // Near side, back to front: inner then outer.
     for outer in [false, true] {
-        if scatter_band(
-            &source, radii, protect, false, outer, split, ramp, lens, &mut kernels, &mut diff,
-        ) {
-            merge_band(&diff, img.w, img.h, &mut layer, &mut cover);
+        if scatter_band(&source, radii, protect, false, outer, split, ramp, lens, &mut kernels, &mut diff) {
+            merge_band(&diff, &source, radii, protect, false, &mut layer, &mut cover);
         }
     }
     for p in 0..n {
         if protect[p] || !radii[p].is_finite() || source.px[p * 4 + 3] == 0.0 {
             continue;
         }
-        let cn = cover[p].clamp(0.0, 1.0);
-        let cf = far_cov[p];
-        let out_a = cn + cf * (1.0 - cn);
-        if out_a <= 1e-6 {
-            continue;
-        }
-        let inv = if layer[p][3] > 1e-6 { 1.0 / layer[p][3] } else { 0.0 };
+        let near_ok = layer[p][3] > 1e-6;
+        let cn = if near_ok { cover[p].clamp(0.0, 1.0) } else { 0.0 };
+        let cs = sharp_alpha(&source, radii, protect, p);
+        let (w_near, w_sharp) = (cn, cs * (1.0 - cn));
+        let w_far = far_cov[p] * (1.0 - (cs + cn).clamp(0.0, 1.0));
+        let out_a = w_near + w_sharp + w_far;
+        if out_a <= 1e-6 { continue; }
+        let inv = if near_ok { 1.0 / layer[p][3] } else { 0.0 };
         for c in 0..3 {
-            let near = layer[p][c] * inv * cn;
-            let far = img.px[p * 4 + c] * cf * (1.0 - cn);
-            img.px[p * 4 + c] = (near + far) / out_a;
+            img.px[p * 4 + c] = (layer[p][c] * inv * w_near + source.px[p * 4 + c] * w_sharp + img.px[p * 4 + c] * w_far) / out_a;
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn scatter_band(
-    source: &Img,
-    radii: &[f32],
-    protect: &[bool],
-    far: bool,
-    outer: bool,
-    split: f32,
-    ramp: f32,
-    lens: &LensParams,
-    kernels: &mut std::collections::HashMap<usize, Kernel>,
-    diff: &mut [Pixel],
+    source: &Img, radii: &[f32], protect: &[bool], far: bool, outer: bool, split: f32, ramp: f32,
+    lens: &LensParams, kernels: &mut std::collections::HashMap<usize, Kernel>, diff: &mut [Pixel],
 ) -> bool {
     diff.fill([0.0; 4]);
     let mut active = false;
-    let w = source.w;
     for (p, &r) in radii.iter().enumerate() {
-        let px = &source.px[p * 4..][..4];
-        if protect[p] || !r.is_finite() || px[3] == 0.0 {
+        if protect[p] || !r.is_finite() || source.px[p * 4 + 3] == 0.0 {
             continue;
         }
         let blur = blur_weight(r);
-        if !outer && ((far && r >= 0.0) || (!far && r < 0.0)) {
-            let s = 1.0 - blur;
-            if s > 0.0 {
-                let a = px[3] * s;
-                let row = (p / w) * (w + 1) + p % w;
-                let value = [px[0] * a, px[1] * a, px[2] * a, a];
-                for c in 0..4 {
-                    diff[row][c] += value[c];
-                    diff[row + 1][c] -= value[c];
-                }
-                active = true;
-            }
-        }
         if blur <= 0.0 || (r > 0.0) != far {
             continue;
         }
@@ -250,22 +205,24 @@ fn scatter_band(
         }
         active = true;
         let key = (r.abs().max(1.0) * 4.0).round() as usize;
-        let k = kernels
-            .entry(key)
-            .or_insert_with(|| kernel(key as f32 * 0.25, lens));
+        let k = kernels.entry(key).or_insert_with(|| kernel(key as f32 * 0.25, lens));
         scatter(diff, source, p, k, weight);
     }
     active
 }
 
-fn merge_band(diff: &[Pixel], w: usize, h: usize, layer: &mut [Pixel], cover: &mut [f32]) {
+fn merge_band(
+    diff: &[Pixel], source: &Img, radii: &[f32], protect: &[bool], far_inner: bool,
+    layer: &mut [Pixel], cover: &mut [f32],
+) {
+    let (w, h) = (source.w, source.h);
     for y in 0..h {
         let mut sum = [0.0; 4];
         for x in 0..w {
             let p = y * w + x;
             accumulate(&mut sum, diff[p + y]);
-            let front = sum[3].clamp(0.0, 1.0);
-            let keep = 1.0 - front;
+            let front = sum[3] + if far_inner { sharp_alpha(source, radii, protect, p) } else { 0.0 };
+            let keep = 1.0 - front.clamp(0.0, 1.0);
             let prev = layer[p];
             let prev_scale = if prev[3] > 1.0 { keep / prev[3] } else { keep };
             layer[p] = [
@@ -491,5 +448,18 @@ mod tests {
         };
         let (split, edge) = (shot(12.0), shot(13.2));
         assert!((split - edge).abs() < 0.01, "split coverage dip: {split} vs {edge}");
+    }
+
+    #[test]
+    fn physical_tiny_alpha_survives_large_radius_scatter() {
+        for sign in [1.0f32, -1.0] {
+            let (w, h) = (9, 9); let mut img = Img::new(w, h);
+            let p = (4 * w + 4) * 4;
+            img.px[p..][..4].copy_from_slice(&[1.0, 1.0, 1.0, 1.0 / 255.0]);
+            let mut radii = vec![0.0; w * h];
+            radii[p / 4] = 40.0 * sign;
+            render_capped(&mut img, &radii, &vec![false; w * h], &physical_lens(), 48.0);
+            assert_eq!(&img.px[p..][..4], &[1.0, 1.0, 1.0, 1.0 / 255.0], "sign {sign}");
+        }
     }
 }

@@ -204,9 +204,10 @@ export function LensPanel(props: {
   const isPhysical = profile.optics === 'thinLens';
   const pairedLens = catalog.recipes.find((r) => r.id === settings.recipeId)?.lens;
   const gate = findCamera(settings.cameraId)?.gateMm;
-  const formatLabel = gate
-    ? `${gate.width}×${gate.height} mm`
-    : `${profile.sensorWidthMm} mm sensor width`;
+  const formatLabel =
+    gate && Math.abs(gate.width - profile.sensorWidthMm) < 1e-6
+      ? `${gate.width}×${gate.height} mm`
+      : `${profile.sensorWidthMm} mm sensor width`;
   const nearFloor = Math.max(profile.minFocusM, (lens.focalMm * 1.05) / 1000);
   const nearM = Math.max(lens.nearM ?? DEFAULT_VIRTUAL_NEAR_M, nearFloor);
   const virtualFocus =

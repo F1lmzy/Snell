@@ -500,7 +500,7 @@ test('physical controls reuse one inference across focus, undo/redo, profile, sc
   await near.fill('2.4');
   await near.blur();
   await page.getByLabel('Lens profile').selectOption('prime-65-mf');
-  await expect(page.getByText(/Actual focal length: 65 mm · f-number: f\/2\.8/)).toBeVisible();
+  await expect(page.getByText(/Format: 43\.8 mm sensor width · Actual focal length: 65 mm · f-number: f\/2\.8/)).toBeVisible();
   await expect(near).toHaveAttribute('min', '0.75');
   const aperture = page.getByLabel('Aperture');
   await aperture.fill('5.6');

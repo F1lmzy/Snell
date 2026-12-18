@@ -546,30 +546,17 @@ mod tests {
         }
     }
 
-    fn lens_params(
-        radius_scale: f32,
-        max_radius_frac: f32,
-        thin_lens: Option<ThinLensParams>,
-    ) -> LensParams {
+    fn lens_params(radius_scale: f32, max_radius_frac: f32, thin_lens: Option<ThinLensParams>) -> LensParams {
         LensParams {
-            focus: 0.5,
-            focus_range: 0.0,
-            radius_scale,
-            max_radius_frac,
-            blades: 0,
-            blade_rotation: 0.0,
-            roundness: 1.0,
-            depth_rect: [0.0, 0.0, 1.0, 1.0],
-            overlay: 0.0,
-            thin_lens,
+            focus: 0.5, focus_range: 0.0, radius_scale, max_radius_frac,
+            blades: 0, blade_rotation: 0.0, roundness: 1.0,
+            depth_rect: [0.0, 0.0, 1.0, 1.0], overlay: 0.0, thin_lens,
         }
     }
 
     fn point_input(w: usize, h: usize) -> Vec<u8> {
         let mut v = vec![0u8; w * h * 4];
-        for px in v.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
+        for px in v.chunks_exact_mut(4) { px[3] = 255; }
         let i = ((h / 2) * w + w / 2) * 4;
         v[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
         v

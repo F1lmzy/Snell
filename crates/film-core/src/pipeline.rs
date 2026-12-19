@@ -1018,8 +1018,7 @@ mod tests {
         for (i, px) in input.chunks_exact_mut(4).enumerate() {
             let (rgb, d) = if i / w < 24 { ([255u8, 255, 255], bg) } else if i / w < 56 { ([20u8, 20, 60], 0.5) } else { ([255u8, 0, 0], fg) };
             px[..3].copy_from_slice(&rgb); px[3] = 255; depth[i] = d;
-        }
-        (input, depth)
+        } (input, depth)
     }
     fn render_p(ctx: &Context, lens: &LensParams, w: usize, h: usize, input: &[u8]) -> Vec<u8> {
         let p = EngineParams { stock: Some(color_stock()), lens: Some(lens.clone()), ..neutral_params() }.sanitized();
@@ -1029,14 +1028,10 @@ mod tests {
     fn physical_three_plane_scene_keeps_bg_off_subject_and_allows_fg_spill() {
         let (w, h) = (120, 80); let luts = HashMap::new(); let lens = physical_lens();
         for bg_depth in [0.0f32, 0.28] {
-            let (input, depth_data) = planes(w, h, bg_depth, 1.0);
-            let depth = DepthMap::new(w, h, depth_data).unwrap(); let ctx = Context { luts: &luts, depth: Some(&depth), mask: None };
-            let out = render_p(&ctx, &lens, w, h, &input);
+            let (input, depth_data) = planes(w, h, bg_depth, 1.0); let depth = DepthMap::new(w, h, depth_data).unwrap();
+            let ctx = Context { luts: &luts, depth: Some(&depth), mask: None }; let out = render_p(&ctx, &lens, w, h, &input);
             let at = |x: usize, y: usize, ch: usize| out[((y * w + x) * 4) + ch] as i32;
-            for ch in 0..3 {
-                let want = input[((25 * w + 60) * 4) + ch] as i32;
-                assert!((at(60, 25, ch) - want).abs() <= 2, "bg {bg_depth} leak ch{ch}: {} vs {want}", at(60, 25, ch));
-            }
+            for ch in 0..3 { let want = input[((25 * w + 60) * 4) + ch] as i32; assert!((at(60, 25, ch) - want).abs() <= 2, "bg {bg_depth} leak ch{ch}: {} vs {want}", at(60, 25, ch)); }
             assert!(at(60, 54, 0) > input[(54 * w + 60) * 4] as i32 + 30, "fg spill missing");
         }
     }
@@ -1045,28 +1040,22 @@ mod tests {
         let (w, h) = (120, 80); let luts = HashMap::new(); let lens = physical_lens();
         let (mut input, mut depth_data) = (vec![0u8; w * h * 4], vec![0.0f32; w * h]);
         for (i, px) in input.chunks_exact_mut(4).enumerate() {
-            let v = if i % w < 60 { 200 } else { 0 };
-            px.copy_from_slice(&[v, v, v, 255]); depth_data[i] = if i % w < 60 { 0.10 } else { 0.35 };
+            let v = if i % w < 60 { 200 } else { 0 }; px.copy_from_slice(&[v, v, v, 255]); depth_data[i] = if i % w < 60 { 0.10 } else { 0.35 };
         }
-        let depth = DepthMap::new(w, h, depth_data).unwrap(); let ctx = Context { luts: &luts, depth: Some(&depth), mask: None };
-        let (mut prev, mut worst) = (None::<Vec<u8>>, 0u8);
+        let depth = DepthMap::new(w, h, depth_data).unwrap(); let ctx = Context { luts: &luts, depth: Some(&depth), mask: None }; let (mut prev, mut worst) = (None::<Vec<u8>>, 0u8);
         for step in 0..=83 {
             let mut l = lens.clone(); l.focus = 0.40 + 0.003 * step as f32; let out = render_p(&ctx, &l, w, h, &input);
-            if let Some(prev) = prev { worst = worst.max(prev.iter().zip(&out).map(|(a, b)| a.abs_diff(*b)).max().unwrap()); }
-            prev = Some(out);
+            if let Some(prev) = prev { worst = worst.max(prev.iter().zip(&out).map(|(a, b)| a.abs_diff(*b)).max().unwrap()); } prev = Some(out);
         }
         assert!(worst <= 25, "hard seam: {worst}");
     }
     #[test]
     fn physical_focus_crossing_r0_between_inner_bands_is_continuous() {
-        let (w, h) = (120, 80); let luts = HashMap::new();
-        let (input, depth_data) = planes(w, h, 0.28, 0.68);
-        let depth = DepthMap::new(w, h, depth_data).unwrap(); let ctx = Context { luts: &luts, depth: Some(&depth), mask: None };
-        let (mut prev, mut worst) = (None::<Vec<u8>>, 0u8);
+        let (w, h) = (120, 80); let luts = HashMap::new(); let (input, depth_data) = planes(w, h, 0.28, 0.68);
+        let depth = DepthMap::new(w, h, depth_data).unwrap(); let ctx = Context { luts: &luts, depth: Some(&depth), mask: None }; let (mut prev, mut worst) = (None::<Vec<u8>>, 0u8);
         for step in 0..=16 {
             let mut l = physical_lens(); l.focus = 0.496 + 0.0005 * step as f32; let out = render_p(&ctx, &l, w, h, &input);
-            if let Some(prev) = prev { worst = worst.max(prev.iter().zip(&out).map(|(a, b)| a.abs_diff(*b)).max().unwrap()); }
-            prev = Some(out);
+            if let Some(prev) = prev { worst = worst.max(prev.iter().zip(&out).map(|(a, b)| a.abs_diff(*b)).max().unwrap()); } prev = Some(out);
         }
         assert!(worst <= 2, "r0 seam: {worst}");
     }

@@ -85,11 +85,7 @@ pub fn render(img: &mut Img, radii: &[f32], protect: &[bool], lens: &LensParams)
 
 /// Physical snapshots split each side of focus into two bands; `max_radius` is frame-global.
 pub fn render_capped(img: &mut Img, radii: &[f32], protect: &[bool], lens: &LensParams, max_radius: f32) {
-    if lens.thin_lens.is_none() {
-        render_legacy(img, radii, protect, lens);
-    } else {
-        render_physical(img, radii, protect, lens, max_radius);
-    }
+    if lens.thin_lens.is_none() { render_legacy(img, radii, protect, lens); } else { render_physical(img, radii, protect, lens, max_radius); }
 }
 
 fn render_legacy(img: &mut Img, radii: &[f32], protect: &[bool], lens: &LensParams) {
@@ -243,15 +239,21 @@ fn merge_far_inner(diff: &[Pixel], source: &Img, radii: &[f32], protect: &[bool]
             } else {
                 let own = (blur_weight(radii[p]) * source.px[p * 4 + 3]).min(fi_a).max(0.0);
                 let res_a = (fi_a - own).max(0.0);
+                let res_w = res_a * (1.0 - fold);
                 let self_cov = fold + own + res_a * (1.0 - fold);
                 let keep = 1.0 - self_cov.clamp(0.0, 1.0);
                 let prev_scale = if prev[3] > 1.0 { keep / prev[3] } else { keep };
-                let s_scale = if fi_a > 0.0 { (own + res_a * (1.0 - fold)) / fi_a } else { 0.0 };
+                let bg_a = res_w + prev[3] * prev_scale;
+                let bg_target = (res_a.min(1.0) * (1.0 - fold)
+                    + cover[p].min(1.0) * (1.0 - fold - own).max(0.0)).min(1.0 - fold);
+                let u = 1.0 - blur_weight(radii[p]);
+                let bg_scale = if bg_a > 1e-6 { (1.0 - u) + u * (bg_target / bg_a) } else { 0.0 };
+                let s_scale = if fi_a > 0.0 { (own + res_w * bg_scale) / fi_a } else { 0.0 };
                 let src = &source.px[p * 4..][..4];
                 for c in 0..3 {
-                    layer[p][c] = src[c] * fold + s[c] * s_scale + prev[c] * prev_scale;
+                    layer[p][c] = src[c] * fold + s[c] * s_scale + prev[c] * prev_scale * bg_scale;
                 }
-                layer[p][3] = self_cov + prev[3] * prev_scale;
+                layer[p][3] = fold + own + bg_a * bg_scale;
                 cover[p] = (fold + own + (cover[p] + res_a) * (1.0 - fold)).min(1.0);
             }
         }
@@ -347,14 +349,12 @@ mod tests {
     fn physical_uniform_color_survives_band_split() {
         let (w, h) = (17, 11); let (mut img, mut radii) = (full(w, h, 1.0), vec![0.0; w * h]);
         for (p, px) in img.px.chunks_exact_mut(4).enumerate() { px.copy_from_slice(&[0.7, 0.4, 0.2, 1.0]); radii[p] = -7.0 + 14.0 * (p % w) as f32 / (w - 1) as f32; }
-        render_capped(&mut img, &radii, &vec![false; w * h], &physical_lens(), 8.0);
-        for px in img.px.chunks_exact(4) { assert!((px[0]-0.7).abs()<1e-5 && (px[1]-0.4).abs()<1e-5 && (px[2]-0.2).abs()<1e-5 && px[3]==1.0, "{px:?}"); }
+        render_capped(&mut img, &radii, &vec![false; w * h], &physical_lens(), 8.0); for px in img.px.chunks_exact(4) { assert!((px[0]-0.7).abs()<1e-5 && (px[1]-0.4).abs()<1e-5 && (px[2]-0.2).abs()<1e-5 && px[3]==1.0, "{px:?}"); }
     }
     #[test]
     fn physical_point_light_keeps_energy_across_both_bands() {
         let mut img = full(15, 15, 1.0); img.px[112 * 4] = 1.0;
-        render_capped(&mut img, &[3.0; 225], &[false; 225], &physical_lens(), 6.0); let center = img.px[112 * 4];
-        assert!((center - 1.0 / 29.0).abs() < 1e-6 && (center - img.px[115 * 4]).abs() < 1e-6 && img.px[116 * 4].abs() < 1e-6, "center {center}");
+        render_capped(&mut img, &[3.0; 225], &[false; 225], &physical_lens(), 6.0); let center = img.px[112 * 4]; assert!((center - 1.0 / 29.0).abs() < 1e-6 && (center - img.px[115 * 4]).abs() < 1e-6 && img.px[116 * 4].abs() < 1e-6, "center {center}");
     }
     #[test]
     fn physical_inner_far_band_occludes_outer_far_band() {
@@ -365,10 +365,7 @@ mod tests {
     #[test]
     fn physical_outer_near_band_composites_in_front_of_inner() {
         let (w, h) = (32, 24); let (mut outer, mut inner) = (Img::new(w, h), Img::new(w, h)); let (mut r_out, mut r_in) = (vec![-4.0; w * h], vec![-4.0; w * h]);
-        for (p, px) in outer.px.chunks_exact_mut(4).enumerate() {
-            let v = if p % w < 12 { 0.0 } else { 1.0 }; px.copy_from_slice(&[v, v, v, 1.0]); inner.px[p * 4..][..4].copy_from_slice(px);
-            if v == 0.0 { r_out[p] = -15.0; } else { r_in[p] = -15.0; }
-        }
+        for (p, px) in outer.px.chunks_exact_mut(4).enumerate() { let v = if p % w < 12 { 0.0 } else { 1.0 }; px.copy_from_slice(&[v, v, v, 1.0]); inner.px[p * 4..][..4].copy_from_slice(px); if v == 0.0 { r_out[p] = -15.0; } else { r_in[p] = -15.0; } }
         let p = (12 * w + 10) * 4;
         render_capped(&mut outer, &r_out, &vec![false; w * h], &physical_lens(), 24.0); render_capped(&mut inner, &r_in, &vec![false; w * h], &physical_lens(), 24.0);
         assert!(outer.px[p] < 0.35 && inner.px[p] > outer.px[p] + 0.15, "{} {}", outer.px[p], inner.px[p]);
@@ -382,17 +379,14 @@ mod tests {
     fn physical_preserves_protected_and_transparent_pixels() {
         let (w, h) = (21, 9); let n = w * h; let mut img = full(w, h, 1.0); let (mut radii, mut protect) = (vec![5.0; n], vec![false; n]);
         let (src, guarded, clear, nei) = ((4 * w + 10) * 4, (4 * w + 12) * 4, (4 * w + 1) * 4, (4 * w + 17) * 4);
-        img.px[src..][..4].copy_from_slice(&[1.0, 0.0, 0.0, 1.0]); img.px[guarded..][..4].copy_from_slice(&[0.2, 0.3, 0.4, 1.0]); img.px[clear..][..4].copy_from_slice(&[0.9, 0.8, 0.7, 0.0]);
-        radii[guarded / 4] = 8.0; protect[guarded / 4] = true; radii[clear / 4] = 8.0; render_capped(&mut img, &radii, &protect, &physical_lens(), 16.0);
+        img.px[src..][..4].copy_from_slice(&[1.0, 0.0, 0.0, 1.0]); img.px[guarded..][..4].copy_from_slice(&[0.2, 0.3, 0.4, 1.0]); img.px[clear..][..4].copy_from_slice(&[0.9, 0.8, 0.7, 0.0]); radii[guarded / 4] = 8.0; protect[guarded / 4] = true; radii[clear / 4] = 8.0; render_capped(&mut img, &radii, &protect, &physical_lens(), 16.0);
         assert_eq!(&img.px[guarded..][..4], &[0.2, 0.3, 0.4, 1.0]); assert_eq!(&img.px[clear..][..4], &[0.9, 0.8, 0.7, 0.0]); assert!(img.px[nei + 1] < 1e-5 && img.px[nei + 2] < 1e-5);
     }
     #[test]
     fn physical_transition_does_not_leak_background_through_solid_subject() {
         let (w, h) = (24, 24); for sign in [1.0f32, -1.0] {
             let (mut img, mut radii) = (full(w, h, 1.0), vec![16.0; w * h]);
-            for (p, px) in img.px.chunks_exact_mut(4).enumerate() {
-                let dark = (8..16).contains(&(p % w)) && (8..16).contains(&(p / w)); let v = if dark { 0.0 } else { 1.0 }; px.copy_from_slice(&[v, v, v, 1.0]); if dark { radii[p] = sign; }
-            }
+            for (p, px) in img.px.chunks_exact_mut(4).enumerate() { let dark = (8..16).contains(&(p % w)) && (8..16).contains(&(p / w)); let v = if dark { 0.0 } else { 1.0 }; px.copy_from_slice(&[v, v, v, 1.0]); if dark { radii[p] = sign; } }
             render_capped(&mut img, &radii, &vec![false; w * h], &physical_lens(), 16.0); assert!(img.px[(12 * w + 12) * 4] < 1e-4, "leak sign {sign}");
         }
     }
@@ -408,8 +402,7 @@ mod tests {
     #[test]
     fn physical_tiny_alpha_survives_large_radius_scatter() {
         for sign in [1.0f32, -1.0] {
-            let (w, h) = (9, 9); let mut img = Img::new(w, h); let p = (4 * w + 4) * 4; let mut radii = vec![0.0; w * h];
-            img.px[p..][..4].copy_from_slice(&[1.0, 1.0, 1.0, 1.0 / 255.0]); radii[p / 4] = 40.0 * sign;
+            let (w, h) = (9, 9); let mut img = Img::new(w, h); let p = (4 * w + 4) * 4; let mut radii = vec![0.0; w * h]; img.px[p..][..4].copy_from_slice(&[1.0, 1.0, 1.0, 1.0 / 255.0]); radii[p / 4] = 40.0 * sign;
             render_capped(&mut img, &radii, &vec![false; w * h], &physical_lens(), 48.0); assert_eq!(&img.px[p..][..4], &[1.0, 1.0, 1.0, 1.0 / 255.0], "sign {sign}");
         }
     }
@@ -428,18 +421,14 @@ mod tests {
         let (w, h) = (40, 40); for (radius, alpha) in [(-1.0f32, 1.0f32), (0.0, 0.5)] {
             let (mut img, mut radii) = (full(w, h, 1.0), vec![4.0; w * h]);
             for (p, px) in img.px.chunks_exact_mut(4).enumerate() { if p % w < 16 { px.copy_from_slice(&[1.0, 1.0, 1.0, 1.0]); radii[p] = 20.0; } else { px.copy_from_slice(&[0.0, 0.0, 1.0, 0.5]); } }
-            let p = 20 * w + 22; img.px[p * 4..][..4].copy_from_slice(&[0.0, 0.0, 0.0, alpha]); radii[p] = radius;
-            render_capped(&mut img, &radii, &vec![false; w * h], &physical_lens(), 24.0); assert!(img.px[p * 4] > 0.02, "far_outer erased r={radius} a={alpha}: {}", img.px[p * 4]);
+            let p = 20 * w + 22; img.px[p * 4..][..4].copy_from_slice(&[0.0, 0.0, 0.0, alpha]); radii[p] = radius; render_capped(&mut img, &radii, &vec![false; w * h], &physical_lens(), 24.0); assert!(img.px[p * 4] > 0.02, "far_outer erased r={radius} a={alpha}: {}", img.px[p * 4]);
         }
     }
     #[test]
     fn physical_r_half_crossing_with_foreground_spill_is_continuous() {
         let (w, h) = (80, 80); let shot = |r: f32| {
             let (mut img, mut radii) = (full(w, h, 1.0), vec![12.0; w * h]);
-            for (p, px) in img.px.chunks_exact_mut(4).enumerate() {
-                if p % w < 44 { px.copy_from_slice(&[1.0, 0.0, 0.0, 1.0]); radii[p] = -20.0; }
-                else if p == 40 * w + 50 { px.copy_from_slice(&[0.0, 0.0, 1.0, 0.5]); radii[p] = r; } else { px.copy_from_slice(&[1.0; 4]); }
-            }
+            for (p, px) in img.px.chunks_exact_mut(4).enumerate() { if p % w < 44 { px.copy_from_slice(&[1.0, 0.0, 0.0, 1.0]); radii[p] = -20.0; } else if p == 40 * w + 50 { px.copy_from_slice(&[0.0, 0.0, 1.0, 0.5]); radii[p] = r; } else { px.copy_from_slice(&[1.0; 4]); } }
             render_capped(&mut img, &radii, &vec![false; w * h], &physical_lens(), 40.0); let c = &img.px[(40 * w + 50) * 4..][..4]; [c[0], c[1], c[2]]
         };
         let (a, b) = (shot(0.5), shot(0.501)); assert!(a[1] > 0.05, "semi-transparent sharp erased background: {a:?}");
@@ -450,10 +439,7 @@ mod tests {
         let (w, h) = (80, 80); let mut prev = None::<[f32; 3]>;
         for step in 0..=8 {
             let r_fg = -12.6 + 0.15 * step as f32; let (mut img, mut radii) = (full(w, h, 1.0), vec![r_fg; w * h]);
-            for (p, px) in img.px.chunks_exact_mut(4).enumerate() {
-                let subject = (38..42).contains(&(p % w)) && (38..42).contains(&(p / w));
-                if subject { px.copy_from_slice(&[0.0, 0.0, 1.0, 1.0]); radii[p] = 0.0; } else { px.copy_from_slice(&[1.0, 0.0, 0.0, 1.0]); }
-            }
+            for (p, px) in img.px.chunks_exact_mut(4).enumerate() { let subject = (38..42).contains(&(p % w)) && (38..42).contains(&(p / w)); if subject { px.copy_from_slice(&[0.0, 0.0, 1.0, 1.0]); radii[p] = 0.0; } else { px.copy_from_slice(&[1.0, 0.0, 0.0, 1.0]); } }
             render_capped(&mut img, &radii, &vec![false; w * h], &physical_lens(), 24.0); let c = &img.px[(40 * w + 40) * 4..][..4]; let cur = [c[0], c[1], c[2]];
             if let Some(prev) = prev { for i in 0..3 { assert!((cur[i] - prev[i]).abs() < 0.01, "split seam step {step}: {prev:?} vs {cur:?}"); } } prev = Some(cur);
         }
@@ -470,8 +456,7 @@ mod tests {
     #[test]
     fn physical_far_inner_merge_occludes_outer_and_preserves_coverage() {
         let inner = |r: f32, alpha: f32, prev: Pixel, cov: f32, fi: f32| {
-            let mut src = Img::new(1, 1); src.px.copy_from_slice(&[0.0, 1.0, 0.0, alpha]); let mut diff = vec![[0.0; 4]; 2]; diff[0] = [0.0, 0.0, fi, fi];
-            let (mut l, mut c) = (vec![prev], vec![cov]); merge_far_inner(&diff, &src, &[r], &[false], &mut l, &mut c); (l[0], c[0])
+            let mut src = Img::new(1, 1); src.px.copy_from_slice(&[0.0, 1.0, 0.0, alpha]); let mut diff = vec![[0.0; 4]; 2]; diff[0] = [0.0, 0.0, fi, fi]; let (mut l, mut c) = (vec![prev], vec![cov]); merge_far_inner(&diff, &src, &[r], &[false], &mut l, &mut c); (l[0], c[0])
         };
         for r in [0.501, 1.499] { let (l, _) = inner(r, 0.5, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0); assert!(l[0] / l[3] < 1e-4 && l[1] > 0.0, "far_outer leaked r={r}: {l:?}"); }
         let (a, _) = inner(1.499, 1.0, [1.0, 0.0, 0.0, 1.55], 0.8, 0.1); let (b, _) = inner(1.501, 1.0, [1.0, 0.0, 0.0, 1.55], 0.8, 0.1);
@@ -481,9 +466,7 @@ mod tests {
     #[test]
     fn physical_near_inner_does_not_steal_outer_occlusion() {
         let (w, h) = (64, 64); let (mut img, mut radii) = (full(w, h, 1.0), vec![-16.0; w * h]);
-        for (p, px) in img.px.chunks_exact_mut(4).enumerate() {
-            let t = p % w == 32 && p / w == 32; px.copy_from_slice(if t { &[0.0, 0.0, 1.0, 1.0] } else { &[1.0, 0.0, 0.0, 1.0] }); if t { radii[p] = -1.0; }
-        }
+        for (p, px) in img.px.chunks_exact_mut(4).enumerate() { let t = p % w == 32 && p / w == 32; px.copy_from_slice(if t { &[0.0, 0.0, 1.0, 1.0] } else { &[1.0, 0.0, 0.0, 1.0] }); if t { radii[p] = -1.0; } }
         render_capped(&mut img, &radii, &vec![false; w * h], &physical_lens(), 24.0); let q = (32 * w + 32) * 4; assert!(img.px[q] > 0.99 && img.px[q + 2] < 0.01, "outer occlusion stolen: {:?}", &img.px[q..][..4]);
     }
     #[test]
@@ -495,9 +478,30 @@ mod tests {
                 if x.abs_diff(24) <= 1 && y.abs_diff(24) <= 1 { px.copy_from_slice(&[0.0, 1.0, 0.0, 0.5]); radii[p] = rt; }
                 else if x > 26 { px.copy_from_slice(&[0.0, 0.0, 1.0, 1.0]); radii[p] = 8.0; } else { px.copy_from_slice(&[1.0, 0.0, 0.0, 1.0]); }
             }
-            render_capped(&mut img, &radii, &vec![false; w * h], &physical_lens(), 8.0);
-            let q = (24 * w + 24) * 4; [img.px[q], img.px[q + 1], img.px[q + 2]]
+            render_capped(&mut img, &radii, &vec![false; w * h], &physical_lens(), 8.0); let q = (24 * w + 24) * 4; [img.px[q], img.px[q + 1], img.px[q + 2]]
         };
         let (a, b) = (shot(-1.499), shot(-1.501)); for c in 0..3 { assert!((a[c] - b[c]).abs() < 0.01, "near -1.5 seam ch{c}: {a:?} vs {b:?}"); }
+    }
+    #[test]
+    fn physical_r_half_crossing_over_mixed_far_bands_is_continuous() {
+        let (w, h, cx, cy) = (48, 48, 24, 24);
+        let shot = |scene: u8, r: f32| {
+            let (mut img, mut radii) = (full(w, h, 1.0), vec![0.0; w * h]);
+            for p in 0..w * h {
+                let (x, y) = (p % w, p / w); let (dx, dy) = (x.abs_diff(cx), y.abs_diff(cy)); let d2 = dx * dx + dy * dy;
+                let px = &mut img.px[p * 4..][..4];
+                if p == cy * w + cx { px.copy_from_slice(&[0.0, 0.0, 1.0, 0.5]); radii[p] = r; }
+                else if scene == 0 && d2 <= 4 { px.copy_from_slice(&[1.0; 4]); radii[p] = 2.0; }
+                else if scene == 0 && d2 <= 36 { px.copy_from_slice(&[0.0, 1.0, 0.0, 1.0]); radii[p] = 6.0; }
+                else if scene == 1 && x < cx { px.copy_from_slice(&[1.0; 4]); radii[p] = 4.0; }
+                else if scene == 1 { px.copy_from_slice(&[0.0, 1.0, 0.0, 1.0]); radii[p] = 20.0; }
+                else { px.copy_from_slice(&[0.0; 4]); }
+            }
+            render_capped(&mut img, &radii, &vec![false; w * h], &physical_lens(), 24.0); let q = (cy * w + cx) * 4; [img.px[q], img.px[q + 1], img.px[q + 2]]
+        };
+        for scene in [0u8, 1] { let (a, b) = (shot(scene, 0.5), shot(scene, 0.501));
+            assert!(a[1] > 0.01 && a[2] > 0.01, "scene {scene} missing background/sharp mix: {a:?}");
+            for c in 0..3 { assert!((a[c] - b[c]).abs() < 0.01, "scene {scene} r0.5 seam ch{c}: {a:?} vs {b:?}"); }
+        }
     }
 }

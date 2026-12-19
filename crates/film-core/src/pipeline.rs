@@ -507,11 +507,7 @@ fn apply_bokeh(
             protect[i] = p;
         }
     }
-    if lens.thin_lens.is_some() {
-        crate::aperture::render_capped(img, &radii, &protect, lens, max_r);
-    } else {
-        crate::aperture::render(img, &radii, &protect, lens);
-    }
+    crate::aperture::render_capped(img, &radii, &protect, lens, max_r);
 }
 
 #[cfg(test)]
@@ -1014,87 +1010,66 @@ mod tests {
         assert_eq!(a, b);
     }
 
+    fn physical_lens() -> LensParams {
+        let mut l = lens_params(0.0, 0.05, Some(ThinLensParams { focal_mm: 50.0, f_number: 1.0, gate_width_mm: 36.0, near_m: 0.5 })); l.focus_range = 0.0; l
+    }
+    fn planes(w: usize, h: usize, bg: f32, fg: f32) -> (Vec<u8>, Vec<f32>) {
+        let (mut input, mut depth) = (vec![0u8; w * h * 4], vec![bg; w * h]);
+        for (i, px) in input.chunks_exact_mut(4).enumerate() {
+            let (rgb, d) = if i / w < 24 { ([255u8, 255, 255], bg) } else if i / w < 56 { ([20u8, 20, 60], 0.5) } else { ([255u8, 0, 0], fg) };
+            px[..3].copy_from_slice(&rgb); px[3] = 255; depth[i] = d;
+        }
+        (input, depth)
+    }
+    fn render_p(ctx: &Context, lens: &LensParams, w: usize, h: usize, input: &[u8]) -> Vec<u8> {
+        let p = EngineParams { stock: Some(color_stock()), lens: Some(lens.clone()), ..neutral_params() }.sanitized();
+        let r = Rect { x: 0, y: 0, w, h }; render_tile(ctx, &p, w, h, &r, input, &r)
+    }
     #[test]
     fn physical_three_plane_scene_keeps_bg_off_subject_and_allows_fg_spill() {
-        let (w, h) = (120, 80);
-        let lens = lens_params(0.0, 0.05, Some(ThinLensParams { focal_mm: 50.0, f_number: 1.0, gate_width_mm: 36.0, near_m: 0.5 }));
-        let full = Rect { x: 0, y: 0, w, h };
-        // Background in far-outer then far-inner, sharp dark subject, near foreground.
+        let (w, h) = (120, 80); let luts = HashMap::new(); let lens = physical_lens();
         for bg_depth in [0.0f32, 0.28] {
-            let (mut input, mut depth_data) = (vec![0u8; w * h * 4], vec![0.0f32; w * h]);
-            for (i, px) in input.chunks_exact_mut(4).enumerate() {
-                let (rgb, d) = if i / w < 24 { ([255u8, 255, 255], bg_depth) } else if i / w < 56 { ([20u8, 20, 60], 0.5) } else { ([255u8, 0, 0], 1.0) };
-                px[..3].copy_from_slice(&rgb);
-                px[3] = 255; depth_data[i] = d;
-            }
-            let depth = DepthMap::new(w, h, depth_data).unwrap(); let luts = HashMap::new();
-            let ctx = Context { luts: &luts, depth: Some(&depth), mask: None };
-            let p = EngineParams { stock: Some(color_stock()), lens: Some(lens.clone()), ..neutral_params() }.sanitized();
-            let out = render_tile(&ctx, &p, w, h, &full, &input, &full);
+            let (input, depth_data) = planes(w, h, bg_depth, 1.0);
+            let depth = DepthMap::new(w, h, depth_data).unwrap(); let ctx = Context { luts: &luts, depth: Some(&depth), mask: None };
+            let out = render_p(&ctx, &lens, w, h, &input);
             let at = |x: usize, y: usize, ch: usize| out[((y * w + x) * 4) + ch] as i32;
             for ch in 0..3 {
                 let want = input[((25 * w + 60) * 4) + ch] as i32;
-                assert!((at(60, 25, ch) - want).abs() <= 2, "bg depth {bg_depth} leaked into sharp subject ch{ch}: {} vs {want}", at(60, 25, ch));
+                assert!((at(60, 25, ch) - want).abs() <= 2, "bg {bg_depth} leak ch{ch}: {} vs {want}", at(60, 25, ch));
             }
-            let base = input[(54 * w + 60) * 4] as i32;
-            assert!(at(60, 54, 0) > base + 30, "foreground blur did not cover subject edge: {} vs {base}", at(60, 54, 0));
+            assert!(at(60, 54, 0) > input[(54 * w + 60) * 4] as i32 + 30, "fg spill missing");
         }
     }
-
     #[test]
     fn physical_band_transition_has_no_hard_seam() {
-        let (w, h) = (120, 80);
-        let mut base = lens_params(0.0, 0.05, Some(ThinLensParams { focal_mm: 50.0, f_number: 1.0, gate_width_mm: 36.0, near_m: 0.5 }));
-        base.focus_range = 0.0;
+        let (w, h) = (120, 80); let luts = HashMap::new(); let lens = physical_lens();
         let (mut input, mut depth_data) = (vec![0u8; w * h * 4], vec![0.0f32; w * h]);
         for (i, px) in input.chunks_exact_mut(4).enumerate() {
             let v = if i % w < 60 { 200 } else { 0 };
-            px[..3].copy_from_slice(&[v, v, v]);
-            px[3] = 255;
-            depth_data[i] = if i % w < 60 { 0.10 } else { 0.35 };
+            px.copy_from_slice(&[v, v, v, 255]); depth_data[i] = if i % w < 60 { 0.10 } else { 0.35 };
         }
-        let depth = DepthMap::new(w, h, depth_data).unwrap();
-        let luts = HashMap::new();
-        let ctx = Context { luts: &luts, depth: Some(&depth), mask: None };
-        let full = Rect { x: 0, y: 0, w, h };
-        let (mut prev, mut worst): (Option<Vec<u8>>, u8) = (None, 0);
+        let depth = DepthMap::new(w, h, depth_data).unwrap(); let ctx = Context { luts: &luts, depth: Some(&depth), mask: None };
+        let (mut prev, mut worst) = (None::<Vec<u8>>, 0u8);
         for step in 0..=83 {
-            let mut lens = base.clone();
-            lens.focus = 0.40 + 0.003 * step as f32;
-            let p = EngineParams { stock: Some(color_stock()), lens: Some(lens), ..neutral_params() }.sanitized();
-            let out = render_tile(&ctx, &p, w, h, &full, &input, &full);
+            let mut l = lens.clone(); l.focus = 0.40 + 0.003 * step as f32; let out = render_p(&ctx, &l, w, h, &input);
             if let Some(prev) = prev { worst = worst.max(prev.iter().zip(&out).map(|(a, b)| a.abs_diff(*b)).max().unwrap()); }
             prev = Some(out);
         }
-        assert!(worst <= 25, "hard seam while focus crosses blur band: step diff {worst}");
+        assert!(worst <= 25, "hard seam: {worst}");
     }
-
     #[test]
     fn physical_focus_crossing_r0_between_inner_bands_is_continuous() {
-        let (w, h) = (120, 80);
-        let mut base = lens_params(0.0, 0.05, Some(ThinLensParams { focal_mm: 50.0, f_number: 1.0, gate_width_mm: 36.0, near_m: 0.5 }));
-        base.focus_range = 0.0;
-        let (mut input, mut depth_data) = (vec![0u8; w * h * 4], vec![0.0f32; w * h]);
-        for (i, px) in input.chunks_exact_mut(4).enumerate() {
-            let (rgb, d) = if i / w < 24 { ([255u8, 255, 255], 0.28) } else if i / w < 56 { ([20u8, 20, 60], 0.5) } else { ([255u8, 0, 0], 0.68) };
-            px[..3].copy_from_slice(&rgb);
-            px[3] = 255; depth_data[i] = d;
-        }
-        let depth = DepthMap::new(w, h, depth_data).unwrap(); let luts = HashMap::new();
-        let ctx = Context { luts: &luts, depth: Some(&depth), mask: None };
-        let full = Rect { x: 0, y: 0, w, h };
-        let (mut prev, mut worst): (Option<Vec<u8>>, u8) = (None, 0);
+        let (w, h) = (120, 80); let luts = HashMap::new();
+        let (input, depth_data) = planes(w, h, 0.28, 0.68);
+        let depth = DepthMap::new(w, h, depth_data).unwrap(); let ctx = Context { luts: &luts, depth: Some(&depth), mask: None };
+        let (mut prev, mut worst) = (None::<Vec<u8>>, 0u8);
         for step in 0..=16 {
-            let mut lens = base.clone();
-            lens.focus = 0.496 + 0.0005 * step as f32;
-            let p = EngineParams { stock: Some(color_stock()), lens: Some(lens), ..neutral_params() }.sanitized();
-            let out = render_tile(&ctx, &p, w, h, &full, &input, &full);
+            let mut l = physical_lens(); l.focus = 0.496 + 0.0005 * step as f32; let out = render_p(&ctx, &l, w, h, &input);
             if let Some(prev) = prev { worst = worst.max(prev.iter().zip(&out).map(|(a, b)| a.abs_diff(*b)).max().unwrap()); }
             prev = Some(out);
         }
-        assert!(worst <= 2, "seam while focus crosses r=0 next to inner bands: step diff {worst}");
+        assert!(worst <= 2, "r0 seam: {worst}");
     }
-
     #[test]
     fn margin_ignores_invalid_lens_radius_cap() {
         let base = EngineParams { softness: 1.0, ..neutral_params() }.sanitized();

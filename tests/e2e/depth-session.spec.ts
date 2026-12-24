@@ -963,17 +963,20 @@ test('export crossing a 512 px tile boundary keeps the preview overlay out of sa
   page.on('pageerror', (e) => errors.push(e.message));
   await setupDepthHarness(page);
   await page.goto('/');
+  // 800×600 so the untiled settled preview is native-size and can be compared
+  // pixel-for-pixel with the 2×2 tiled export (boundaries at x=512 and y=512).
   const fixture = await page.evaluate(() => {
-    const w = 1100, h = 600;
+    const w = 800, h = 600;
     const c = document.createElement('canvas'); c.width = w; c.height = h;
     const ctx = c.getContext('2d')!;
     const img = ctx.createImageData(w, h);
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
         const i = (y * w + x) * 4;
-        img.data[i] = Math.round(30 + 180 * x / w);
-        img.data[i + 1] = Math.round(40 + 150 * y / h);
-        img.data[i + 2] = 120;
+        const light = (((x >> 4) + (y >> 4)) & 1) === 0;
+        img.data[i] = light ? 235 : 20;
+        img.data[i + 1] = light ? 225 : 30;
+        img.data[i + 2] = light ? 205 : 45;
         img.data[i + 3] = 255;
       }
     }
@@ -982,6 +985,9 @@ test('export crossing a 512 px tile boundary keeps the preview overlay out of sa
   });
   await uploadPngFixture(page, 'tile-overlay-fixture.png', fixture);
   await page.getByRole('button', { name: 'Rangefinder 35 Kit' }).click();
+  const grain = page.getByLabel('Grain');
+  await grain.fill('0');
+  await grain.blur();
   await page.getByLabel('Lens blur').check();
   await setConfig(page, { inferHold: true });
   await page.getByRole('button', { name: 'Analyze depth' }).click();
@@ -992,19 +998,37 @@ test('export crossing a 512 px tile boundary keeps the preview overlay out of sa
     const w = rec.width, ht = rec.height;
     const data = new Float32Array(w * ht);
     for (let y = 0; y < ht; y++) {
-      for (let x = 0; x < w; x++) data[y * w + x] = 0.15 + 0.7 * x / (w - 1);
+      for (let x = 0; x < w; x++) data[y * w + x] = 0.05 + 0.9 * x / (w - 1);
     }
     h.releaseInfers({ data });
   });
   await expect(page.getByText('Depth ready', { exact: true })).toBeVisible({ timeout: 60_000 });
   const canvas = page.locator('canvas.photo');
   const box = (await canvas.boundingBox())!;
-  await canvas.click({ position: { x: box.width * 0.5, y: box.height * 0.5 } });
+  // Focus near the left edge so the x=512 boundary is strongly defocused
+  // (thin-lens CoC ~4 px) while high-contrast 16 px blocks cross both seams.
+  await canvas.click({ position: { x: box.width * 0.08, y: box.height * 0.5 } });
   await expect(page.locator('p[role="status"]')).toContainText('Focus updated.');
+  await waitPreviewsSettled(page);
+  const previewOff = await page.evaluate(() => {
+    const c = document.querySelector('canvas.photo') as HTMLCanvasElement;
+    const ref = new Uint8ClampedArray(c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data);
+    (window as any).__tileRef = ref;
+    let hash = 2166136261, nonblank = 0;
+    for (let i = 0; i < ref.length; i += 4) {
+      hash ^= ref[i]; hash = Math.imul(hash, 16777619);
+      hash ^= ref[i + 1]; hash = Math.imul(hash, 16777619);
+      hash ^= ref[i + 2]; hash = Math.imul(hash, 16777619);
+      if (ref[i] + ref[i + 1] + ref[i + 2] > 0) nonblank++;
+    }
+    return { width: c.width, height: c.height, hash: hash >>> 0, nonblank };
+  });
+  expect(previewOff).toMatchObject({ width: 800, height: 600, nonblank: 480000 });
   const overlay = page.getByLabel(/Depth overlay/);
   await overlay.check();
   await waitPreviewsSettled(page);
   const previewOn = await canvasHash(page);
+  expect(previewOn).not.toBe(previewOff.hash);
 
   const exportPng = async () => {
     await page.getByRole('button', { name: 'Save', exact: true }).click();
@@ -1027,34 +1051,36 @@ test('export crossing a 512 px tile boundary keeps the preview overlay out of sa
       ctx.drawImage(bmp, 0, 0);
       bmp.close();
       const d = ctx.getImageData(0, 0, width, height).data;
-      let hash = 2166136261, nonblank = 0;
+      const ref = (window as any).__tileRef as Uint8ClampedArray;
+      let hash = 2166136261, nonblank = 0, maxDiff = 0;
       for (let i = 0; i < d.length; i += 4) {
         hash ^= d[i]; hash = Math.imul(hash, 16777619);
         hash ^= d[i + 1]; hash = Math.imul(hash, 16777619);
         hash ^= d[i + 2]; hash = Math.imul(hash, 16777619);
         if (d[i] + d[i + 1] + d[i + 2] > 0) nonblank++;
+        if (ref.length === d.length) {
+          for (let k = 0; k < 4; k++) maxDiff = Math.max(maxDiff, Math.abs(d[i + k] - ref[i + k]));
+        }
       }
-      const at = (x: number, y: number) => d[(y * width + x) * 4] + d[(y * width + x) * 4 + 1] + d[(y * width + x) * 4 + 2];
-      let seam = 0, neighbor = 0;
-      for (let y = 4; y < height - 4; y += 4) {
-        seam = Math.max(seam, Math.abs(at(512, y) - at(511, y)));
-        neighbor = Math.max(neighbor, Math.abs(at(511, y) - at(510, y)), Math.abs(at(513, y) - at(512, y)));
-      }
-      return { width, height, bytes: blob.size, hash: hash >>> 0, nonblank, seam, neighbor };
+      return { width, height, bytes: blob.size, hash: hash >>> 0, nonblank, maxDiff };
     });
     await page.getByRole('button', { name: 'Close' }).click();
     return out;
   };
 
+  // The tiled export must match the untiled preview at both 512 px seams; only
+  // an occasional 1 LSB float rounding difference in the box-blur accumulator
+  // is allowed.
   const withOverlay = await exportPng();
-  expect(withOverlay).toMatchObject({ width: 1100, height: 600, nonblank: 660000 });
+  expect(withOverlay).toMatchObject({ width: 800, height: 600, nonblank: 480000 });
+  expect(withOverlay.maxDiff).toBeLessThanOrEqual(1);
   expect(withOverlay.bytes).toBeGreaterThan(20_000);
   await overlay.uncheck();
   await waitPreviewsSettled(page);
-  const previewOff = await canvasHash(page);
-  expect(previewOn).not.toBe(previewOff);
+  expect(await canvasHash(page)).toBe(previewOff.hash);
   const withoutOverlay = await exportPng();
   expect(withOverlay.hash).toBe(withoutOverlay.hash);
-  expect(withOverlay.seam).toBeLessThanOrEqual(withOverlay.neighbor + 2);
+  expect(withoutOverlay).toMatchObject({ width: 800, height: 600, nonblank: 480000 });
+  expect(withoutOverlay.maxDiff).toBeLessThanOrEqual(1);
   expect(errors).toEqual([]);
 });

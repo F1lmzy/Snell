@@ -1,7 +1,12 @@
 import { existsSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { expect, test, type Page } from '@playwright/test';
 
-const REAL_MODEL = 'web/public/models/depthpro2-s-v1/manifest.json';
+const REAL_MODEL = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  '../../web/public/models/depthpro2-s-v1/manifest.json',
+);
 
 const canvasHash = (page: Page) =>
   page.evaluate(() => {
@@ -54,7 +59,7 @@ test('real Depth Pro 2 S: switch kits, tap focus, compare Lens only/detail and e
   const box = (await canvas.boundingBox())!;
   await canvas.click({ position: { x: box.width * 0.32, y: box.height * 0.55 } });
   await expect(page.locator('p[role="status"]')).toContainText('Focus updated.');
-  await expect(page.getByText(/Virtual focus: /)).toBeVisible();
+  await expect(page.getByText(/Virtual focus: (\d+\.\d m|∞)\./)).toBeVisible();
   await page.waitForTimeout(1200);
 
   // Lens only must repaint relative to the After film look.

@@ -38,11 +38,11 @@ async function setupDepthHarness(page: Page) {
           item.worker.emit({ type: 'LOADED', backend: 'wasm', cached: false });
         }
       },
-      releaseInfers(opts?: { imageId?: number; value?: number; width?: number; height?: number }) {
+      releaseInfers(opts?: { imageId?: number; value?: number; width?: number; height?: number; data?: Float32Array }) {
         for (const rec of h.pendingInfers.splice(0)) {
           const width = opts?.width ?? rec.width;
           const height = opts?.height ?? rec.height;
-          const data = new Float32Array(width * height).fill(opts?.value ?? 0.5);
+          const data = opts?.data ?? new Float32Array(width * height).fill(opts?.value ?? 0.5);
           rec.worker.emit({
             type: 'DEPTH',
             requestId: rec.requestId,
@@ -859,4 +859,228 @@ test('repro: clear during in-flight export settles and resets exporting', async 
   await openSample(page);
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Export', exact: true })).toBeEnabled();
+});
+
+/* ----- T8: deterministic aperture quality and export/tile verification ----- */
+
+async function uploadPngFixture(page: Page, name: string, base64: string) {
+  await page.locator('input[type="file"]').setInputFiles({
+    name, mimeType: 'image/png', buffer: Buffer.from(base64, 'base64'),
+  });
+  await expect(page.locator('p[role="status"]')).toContainText(`Opened ${name}`);
+}
+
+test('wide-open aperture lowers textured background contrast more than stopped-down while subject stays sharp', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await setupDepthHarness(page);
+  await page.goto('/');
+  const fixture = await page.evaluate(() => {
+    const w = 800, h = 600;
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const ctx = c.getContext('2d')!;
+    for (let y = 0; y < h; y += 4) {
+      for (let x = 0; x < w; x += 4) {
+        const subject = x >= w * 0.3 && x < w * 0.7 && y >= h * 0.25 && y < h * 0.75;
+        const parity = ((x >> 2) + (y >> 2)) & 1;
+        const v = subject ? (parity ? 230 : 25) : (parity ? 190 : 65);
+        ctx.fillStyle = subject
+          ? `rgb(${v},${Math.round(v * 0.75)},${Math.round(v * 0.5)})`
+          : `rgb(${Math.round(v * 0.55)},${v},${Math.round(v * 0.7)})`;
+        ctx.fillRect(x, y, 4, 4);
+      }
+    }
+    return c.toDataURL('image/png').split(',')[1];
+  });
+  await uploadPngFixture(page, 'aperture-fixture.png', fixture);
+  // Physical 65 mm kit; zero lens spatial defaults and Lens only remove vignette,
+  // softness and film stock/color so the remaining difference is aperture only.
+  await page.getByRole('button', { name: 'Medium Format 65 Kit' }).click();
+  for (const label of ['Vignette', 'Softness']) {
+    const input = page.getByLabel(label);
+    await input.fill('0');
+    await input.blur();
+  }
+  await page.getByLabel('Lens blur').check();
+  await setConfig(page, { inferHold: true });
+  await page.getByRole('button', { name: 'Analyze depth' }).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__harness.pendingInfers.length)).toBe(1);
+  await page.evaluate(() => {
+    const h = (window as any).__harness;
+    const rec = h.pendingInfers[0];
+    const w = rec.width, ht = rec.height;
+    const data = new Float32Array(w * ht);
+    for (let y = 0; y < ht; y++) {
+      for (let x = 0; x < w; x++) {
+        const subject = x >= w * 0.3 && x < w * 0.7 && y >= ht * 0.25 && y < ht * 0.75;
+        data[y * w + x] = subject ? 0.9 : 0.15;
+      }
+    }
+    h.releaseInfers({ data });
+  });
+  await expect(page.getByText('Depth ready', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('button', { name: 'Lens only' }).click();
+  const canvas = page.locator('canvas.photo');
+  const box = (await canvas.boundingBox())!;
+  await canvas.click({ position: { x: box.width * 0.5, y: box.height * 0.5 } });
+  await expect(page.locator('p[role="status"]')).toContainText('Focus updated.');
+  await waitPreviewsSettled(page);
+
+  const contrastAt = async (fNumber: string) => {
+    const aperture = page.getByLabel('Aperture');
+    await aperture.fill(fNumber);
+    await aperture.blur();
+    await waitPreviewsSettled(page);
+    await page.waitForTimeout(100);
+    return page.evaluate(() => {
+      const c = document.querySelector('canvas.photo') as HTMLCanvasElement;
+      const ctx = c.getContext('2d')!;
+      const contrast = (x0: number, y0: number, x1: number, y1: number) => {
+        const d = ctx.getImageData(
+          Math.floor(x0 * c.width), Math.floor(y0 * c.height),
+          Math.floor((x1 - x0) * c.width), Math.floor((y1 - y0) * c.height),
+        ).data;
+        let sum = 0, sq = 0, n = 0;
+        for (let i = 0; i < d.length; i += 4) {
+          const lum = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+          sum += lum; sq += lum * lum; n++;
+        }
+        const mean = sum / n;
+        return Math.sqrt(Math.max(0, sq / n - mean * mean));
+      };
+      return { bg: contrast(0.04, 0.25, 0.24, 0.75), subj: contrast(0.38, 0.33, 0.62, 0.67) };
+    });
+  };
+  const wide = await contrastAt('2.8');
+  const stopped = await contrastAt('22');
+  expect(wide.bg).toBeLessThan(stopped.bg * 0.75);
+  expect(wide.subj).toBeGreaterThan(stopped.subj * 0.9);
+  expect(errors).toEqual([]);
+});
+
+test('export crossing a 512 px tile boundary keeps the preview overlay out of saved pixels', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await setupDepthHarness(page);
+  await page.goto('/');
+  // 800×600 so the untiled settled preview is native-size and can be compared
+  // pixel-for-pixel with the 2×2 tiled export (boundaries at x=512 and y=512).
+  const fixture = await page.evaluate(() => {
+    const w = 800, h = 600;
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const ctx = c.getContext('2d')!;
+    const img = ctx.createImageData(w, h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        const light = (((x >> 4) + (y >> 4)) & 1) === 0;
+        img.data[i] = light ? 235 : 20;
+        img.data[i + 1] = light ? 225 : 30;
+        img.data[i + 2] = light ? 205 : 45;
+        img.data[i + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    return c.toDataURL('image/png').split(',')[1];
+  });
+  await uploadPngFixture(page, 'tile-overlay-fixture.png', fixture);
+  await page.getByRole('button', { name: 'Rangefinder 35 Kit' }).click();
+  const grain = page.getByLabel('Grain');
+  await grain.fill('0');
+  await grain.blur();
+  await page.getByLabel('Lens blur').check();
+  await setConfig(page, { inferHold: true });
+  await page.getByRole('button', { name: 'Analyze depth' }).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__harness.pendingInfers.length)).toBe(1);
+  await page.evaluate(() => {
+    const h = (window as any).__harness;
+    const rec = h.pendingInfers[0];
+    const w = rec.width, ht = rec.height;
+    const data = new Float32Array(w * ht);
+    for (let y = 0; y < ht; y++) {
+      for (let x = 0; x < w; x++) data[y * w + x] = 0.05 + 0.9 * x / (w - 1);
+    }
+    h.releaseInfers({ data });
+  });
+  await expect(page.getByText('Depth ready', { exact: true })).toBeVisible({ timeout: 60_000 });
+  const canvas = page.locator('canvas.photo');
+  const box = (await canvas.boundingBox())!;
+  // Focus near the left edge so the x=512 boundary is strongly defocused
+  // (thin-lens CoC ~4 px) while high-contrast 16 px blocks cross both seams.
+  await canvas.click({ position: { x: box.width * 0.08, y: box.height * 0.5 } });
+  await expect(page.locator('p[role="status"]')).toContainText('Focus updated.');
+  await waitPreviewsSettled(page);
+  const previewOff = await page.evaluate(() => {
+    const c = document.querySelector('canvas.photo') as HTMLCanvasElement;
+    const ref = new Uint8ClampedArray(c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data);
+    (window as any).__tileRef = ref;
+    let hash = 2166136261, nonblank = 0;
+    for (let i = 0; i < ref.length; i += 4) {
+      hash ^= ref[i]; hash = Math.imul(hash, 16777619);
+      hash ^= ref[i + 1]; hash = Math.imul(hash, 16777619);
+      hash ^= ref[i + 2]; hash = Math.imul(hash, 16777619);
+      if (ref[i] + ref[i + 1] + ref[i + 2] > 0) nonblank++;
+    }
+    return { width: c.width, height: c.height, hash: hash >>> 0, nonblank };
+  });
+  expect(previewOff).toMatchObject({ width: 800, height: 600, nonblank: 480000 });
+  const overlay = page.getByLabel(/Depth overlay/);
+  await overlay.check();
+  await waitPreviewsSettled(page);
+  const previewOn = await canvasHash(page);
+  expect(previewOn).not.toBe(previewOff.hash);
+
+  const exportPng = async () => {
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.getByRole('radio', { name: 'PNG' }).check();
+    const oldHref = await page.getByRole('link', { name: /^Save / }).getAttribute('href', { timeout: 500 }).catch(() => null);
+    await page.getByRole('button', { name: 'Export', exact: true }).click();
+    await expect.poll(async () => {
+      const link = page.getByRole('link', { name: /^Save / });
+      if (!(await link.count())) return null;
+      const href = await link.getAttribute('href');
+      return href && href !== oldHref ? href : null;
+    }, { timeout: 120_000 }).not.toBeNull();
+    const out = await page.evaluate(async () => {
+      const link = [...document.querySelectorAll('a')].find((a) => /^Save /.test(a.textContent ?? '')) as HTMLAnchorElement;
+      const blob = await (await fetch(link.href)).blob();
+      const bmp = await createImageBitmap(blob);
+      const width = bmp.width, height = bmp.height;
+      const c = document.createElement('canvas'); c.width = width; c.height = height;
+      const ctx = c.getContext('2d')!;
+      ctx.drawImage(bmp, 0, 0);
+      bmp.close();
+      const d = ctx.getImageData(0, 0, width, height).data;
+      const ref = (window as any).__tileRef as Uint8ClampedArray;
+      let hash = 2166136261, nonblank = 0, maxDiff = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        hash ^= d[i]; hash = Math.imul(hash, 16777619);
+        hash ^= d[i + 1]; hash = Math.imul(hash, 16777619);
+        hash ^= d[i + 2]; hash = Math.imul(hash, 16777619);
+        if (d[i] + d[i + 1] + d[i + 2] > 0) nonblank++;
+        if (ref.length === d.length) {
+          for (let k = 0; k < 4; k++) maxDiff = Math.max(maxDiff, Math.abs(d[i + k] - ref[i + k]));
+        }
+      }
+      return { width, height, bytes: blob.size, hash: hash >>> 0, nonblank, maxDiff };
+    });
+    await page.getByRole('button', { name: 'Close' }).click();
+    return out;
+  };
+
+  // The tiled export must match the untiled preview at both 512 px seams; only
+  // an occasional 1 LSB float rounding difference in the box-blur accumulator
+  // is allowed.
+  const withOverlay = await exportPng();
+  expect(withOverlay).toMatchObject({ width: 800, height: 600, nonblank: 480000 });
+  expect(withOverlay.maxDiff).toBeLessThanOrEqual(1);
+  expect(withOverlay.bytes).toBeGreaterThan(20_000);
+  await overlay.uncheck();
+  await waitPreviewsSettled(page);
+  expect(await canvasHash(page)).toBe(previewOff.hash);
+  const withoutOverlay = await exportPng();
+  expect(withOverlay.hash).toBe(withoutOverlay.hash);
+  expect(withoutOverlay).toMatchObject({ width: 800, height: 600, nonblank: 480000 });
+  expect(withoutOverlay.maxDiff).toBeLessThanOrEqual(1);
+  expect(errors).toEqual([]);
 });

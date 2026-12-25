@@ -33,7 +33,7 @@ emit_result() {
       errorLog = lines.slice(-150).join("\n");
     }
     const fullSummary = errorFile && errorLog ? `${summary}\n${errorLog}` : summary;
-    process.stdout.write(JSON.stringify({ outcome, summary: fullSummary, outputs: { error_log: errorLog } }) + "\n");
+    process.stdout.write(JSON.stringify({ outcome, summary: fullSummary, outputs: { error_log: errorLog || "no errors" } }) + "\n");
   ' "$outcome" "$summary" "$error_file"
 }
 

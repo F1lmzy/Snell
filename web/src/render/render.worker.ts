@@ -439,7 +439,18 @@ function yieldSoon() {
 }
 
 async function taskExport(msg: Extract<ToWorker, { type: 'EXPORT' }>) {
-  const { requestId, imageId, settings, settingsRevision, format, quality, outputWidth, outputHeight } = msg;
+  const { requestId, imageId, settingsRevision, format, quality, outputWidth, outputHeight } = msg;
+  // The depth overlay is a preview aid; never bake it into saved pixels.
+  const lens = msg.settings.engine.lens;
+  const settings = lens?.overlay
+    ? {
+        ...msg.settings,
+        engine: {
+          ...msg.settings.engine,
+          lens: { ...lens, overlay: 0 },
+        },
+      }
+    : msg.settings;
   const progress = (phase: 'decode' | 'render' | 'encode', done: number, total: number) =>
     post({ type: 'PROGRESS', requestId, imageId, phase, done, total });
   try {

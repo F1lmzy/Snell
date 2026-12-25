@@ -64,6 +64,20 @@ function checkRef(ref, index, what, label, err) {
   return target ?? null;
 }
 
+function checkLens(lens, label, err) {
+  if (lens.optics !== undefined && lens.optics !== 'thinLens') {
+    err(`${label}: bad optics discriminator (expected "thinLens" when present)`);
+  }
+  if (!num(lens.minFocusM) || lens.minFocusM <= 0) {
+    err(`${label}: minFocusM must be positive finite`);
+    return;
+  }
+  const maxFocalMm = Array.isArray(lens.focalRangeMm) ? lens.focalRangeMm[1] : null;
+  if (num(maxFocalMm) && maxFocalMm > 0 && lens.minFocusM <= maxFocalMm / 1000) {
+    err(`${label}: minFocusM ${lens.minFocusM}m is impossible for ${maxFocalMm}mm focal length`);
+  }
+}
+
 function checkPair(camera, lens, label, err) {
   if (!camera.gateMm) return err(`${label}: lens pairing requires camera ${camera.id} gateMm`);
   const g = camera.gateMm;
@@ -115,6 +129,7 @@ export function validateKitCatalog(catalog) {
         if (p.stoppedDownDefaults !== undefined) {
           checkControls(p, 'stoppedDownDefaults', ['vignette', 'softness'], label, err);
         }
+        checkLens(p, label, err);
       }
     }
     indexes[kind] = index;

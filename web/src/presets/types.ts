@@ -85,6 +85,8 @@ export interface LensProfile {
   /** Roundness when fully stopped down (1 = always circular). */
   stoppedDownRoundness: number;
   minFocusM: number;
+  /** Optical model for defocus math; absent means legacy profile. */
+  optics?: 'thinLens';
   /** 0..100. Replace the camera's vignette/softness while Lens mode is on. */
   defaults: { vignette: number; softness: number };
   /** 0..100. Override `defaults` when the aperture is stopped down. */
@@ -109,6 +111,8 @@ export interface LensSettings {
   aperture: number;
   /** Normalized focus depth 0 (far)..1 (near); null until depth is available / tapped. */
   focus: number | null;
+  /** Optional virtual near-plane distance in metres; bounded below by the lens minimum focus. */
+  nearM?: number;
   framing: 'keep' | 'match';
   overlay: boolean;
 }

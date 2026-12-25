@@ -34,6 +34,20 @@ export interface StockParams {
   halationGain: number;
 }
 
+export interface ThinLensParams {
+  /** Focal length in mm. */
+  focalMm: number;
+  /** Aperture f-number N. */
+  fNumber: number;
+  /** Sensor / gate width in mm. */
+  gateWidthMm: number;
+  /**
+   * Virtual near-focus distance in metres, inferred for the optical
+   * simulation (not a measured distance). Kept safely above focalMm / 1000.
+   */
+  nearM: number;
+}
+
 export interface LensParams {
   /** Normalized depth of the focus plane, 0 (far) .. 1 (near). */
   focus: number;
@@ -56,6 +70,8 @@ export interface LensParams {
   depthRect: [number, number, number, number];
   /** 0..1: blend a focus-visualization overlay (green=in focus, blue=far, red=near). */
   overlay: number;
+  /** Optional thin-lens contract; omitted or null in legacy snapshots. */
+  thinLens?: ThinLensParams | null;
 }
 
 /** Fully resolved parameters for one render. Serialized as JSON for Engine.render. */

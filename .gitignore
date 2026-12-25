@@ -1,10 +1,10 @@
-node_modules/
+node_modules
 dist/
 target/
 .wrangler/
 web/src/wasm/pkg-*/
-web/public/models/
-web/public/ort/
+web/public/models
+web/public/ort
 test-results/
 playwright-report/
 *.log

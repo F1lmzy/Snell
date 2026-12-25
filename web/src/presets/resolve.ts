@@ -19,6 +19,8 @@ export interface ResolveContext {
 
 /** Typical phone main-camera equivalent focal length, used when EXIF is missing. */
 export const DEFAULT_SOURCE_FOCAL_35MM = 26;
+/** Default virtual depth map near-plane distance in metres. */
+export const DEFAULT_VIRTUAL_NEAR_M = 1.2;
 export const OVERRIDE_KEYS: OverrideKey[] = ['grain', 'halation', 'bloom', 'vignette', 'softness'];
 
 export function defaultLensSettings(): EditorSettings['lens'] {
@@ -48,11 +50,20 @@ export function defaultSettings(): EditorSettings {
   };
 }
 
-/** Select a recipe: apply its camera + stock defaults, clear overrides. One undoable action. */
+/** Select a recipe: apply its camera + stock defaults and paired lens kit, clear overrides. One undoable action. */
 export function applyRecipe(s: EditorSettings, recipeId: string): EditorSettings {
   const recipe = findRecipe(recipeId);
   if (!recipe) return s;
-  return { ...s, recipeId, cameraId: recipe.camera.id, stockId: recipe.stock.id, overrides: {} };
+  const lens = recipe.lens ? findLens(recipe.lens.id) : null;
+  const lensSettings = lens
+    ? {
+        ...s.lens,
+        profileId: lens.id,
+        focalMm: lens.focalRangeMm[0],
+        aperture: lens.defaultAperture,
+      }
+    : s.lens;
+  return { ...s, recipeId, cameraId: recipe.camera.id, stockId: recipe.stock.id, overrides: {}, lens: lensSettings };
 }
 
 /** Swap only the film stock; camera and explicit overrides are kept (F2). */
@@ -61,7 +72,7 @@ export function swapStock(s: EditorSettings, stockId: string): EditorSettings {
   return { ...s, stockId };
 }
 
-/** Reset: restore canonical recipe pairing, clear overrides and quick controls. Lens state is kept. */
+/** Reset: restore canonical recipe pairing, clear overrides and quick controls. Paired kits restore lens defaults; Lens toggle/focus/framing/overlay are kept. */
 export function resetToRecipe(s: EditorSettings): EditorSettings {
   const base = { ...s, exposureEv: 0, warmth: 0, strength: 100, overrides: {} };
   return s.recipeId ? applyRecipe(base, s.recipeId) : { ...base, cameraId: null, stockId: null };
@@ -80,11 +91,26 @@ export function isCustomized(s: EditorSettings): boolean {
   );
 }
 
+function apertureStopRatio(lens: LensProfile, aperture: number): number {
+  const [nMin, nMax] = lens.apertureRange;
+  const n = clamp(aperture, nMin, nMax);
+  return nMax > nMin ? Math.log(n / nMin) / Math.log(nMax / nMin) : 0;
+}
+
+function lensSpatialDefault(lens: LensProfile, aperture: number, key: 'vignette' | 'softness'): number {
+  const wide = lens.defaults[key];
+  if (!lens.stoppedDownDefaults) return wide;
+  const t = apertureStopRatio(lens, aperture);
+  return wide + (lens.stoppedDownDefaults[key] - wide) * t;
+}
+
 /** Default (non-overridden) 0..100 value of an advanced control. */
 export function defaultValue(s: EditorSettings, key: OverrideKey): number {
   const lensOn = s.lens.enabled;
   const lens = findLens(s.lens.profileId);
-  if (lensOn && lens && (key === 'vignette' || key === 'softness')) return lens.defaults[key];
+  if (lensOn && lens && (key === 'vignette' || key === 'softness')) {
+    return lensSpatialDefault(lens, s.lens.aperture, key);
+  }
   if (key === 'grain' || key === 'halation') return findStock(s.stockId)?.defaults[key] ?? 0;
   return findCamera(s.cameraId)?.defaults[key] ?? 0;
 }
@@ -127,19 +153,24 @@ export function computeFrame(s: EditorSettings, ctx: ResolveContext): Rect | nul
   };
 }
 
+function resolveNearM(s: EditorSettings, lens: LensProfile, focalMm: number): number {
+  const requested = s.lens.nearM;
+  const base = requested !== undefined && Number.isFinite(requested) ? requested : DEFAULT_VIRTUAL_NEAR_M;
+  return Math.max(base, lens.minFocusM, (focalMm * 1.05) / 1000);
+}
+
 function resolveLens(s: EditorSettings, ctx: ResolveContext, frame: Rect | null): LensParams | null {
   if (!s.lens.enabled || !ctx.depthAvailable) return null;
   const lens = findLens(s.lens.profileId);
   if (!lens) return null;
-  const [nMin, nMax] = lens.apertureRange;
-  const n = clamp(s.lens.aperture, nMin, nMax);
+  const n = clamp(s.lens.aperture, lens.apertureRange[0], lens.apertureRange[1]);
   const focal = clamp(s.lens.focalMm, lens.focalRangeMm[0], lens.focalRangeMm[1]);
   const eq = equivalentFocal(lens, focal) / 50;
   // Keep framing (subject size held): blur ~ f/N. Match framing (same viewpoint, crop): blur ~ f^2/N.
   const framingFactor = s.lens.framing === 'match' ? eq * eq : eq;
-  const t = nMax > nMin ? Math.log(n / nMin) / Math.log(nMax / nMin) : 0;
+  const t = apertureStopRatio(lens, n);
   const f = frame ?? { x: 0, y: 0, width: ctx.sourceWidth, height: ctx.sourceHeight };
-  return {
+  const base: LensParams = {
     focus: clamp(s.lens.focus ?? 0.6, 0, 1),
     focusRange: clamp((0.012 * n) / 1.4, 0.008, 0.2),
     radiusScale: 0.06 * framingFactor * (1.8 / n),
@@ -154,6 +185,16 @@ function resolveLens(s: EditorSettings, ctx: ResolveContext, frame: Rect | null)
       (f.y + f.height) / ctx.sourceHeight,
     ],
     overlay: s.lens.overlay ? 0.45 : 0,
+  };
+  if (lens.optics !== 'thinLens') return base;
+  return {
+    ...base,
+    thinLens: {
+      focalMm: focal,
+      fNumber: n,
+      gateWidthMm: lens.sensorWidthMm,
+      nearM: resolveNearM(s, lens, focal),
+    },
   };
 }
 
